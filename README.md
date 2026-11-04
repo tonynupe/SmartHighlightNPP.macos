@@ -2,21 +2,77 @@
 
 SmartHighlight plugin for Nextpad++ (macOS):
 
-- Dockable highlight panel (10 styles, persisted)
-- Cisco log parsing — Q.850 cause codes, DTMF blocks, X.509 / SAML decoding
-- Nested archive extractor
+- Dockable highlight panel with 10 editable colors, saved between sessions, following light/dark mode
+- Quick highlight colors in the editor's right-click menu
+- Highlight presets (four built-in sets and your own) and `.cch` import/export
+- Optional per-folder highlight lists
+- Cisco log parsing: Q.850 cause codes, DTMF blocks, X.509 and SAML decoding, with hover tips
+- Nested archive extractor (the original archive goes to the Trash by default)
+- Phone Control (prototype): view a Cisco IP phone's screen and send keys
+- Toolbar buttons: toggle panel, Phone Control, Extract Archive
 
 ## Credits
 
 Written by **Anthony Nunez** ([@tonynupe](https://github.com/tonynupe)) — original:
 [tonynupe/SmartHighlightNPP](https://github.com/tonynupe/SmartHighlightNPP). It is a
 port of his Sublime Text package [tonynupe/CiscoCollab](https://github.com/tonynupe/CiscoCollab).
-All of the plugin's functionality is his work.
 
-This fork exists so the artifact users download is built from source that can be
-reviewed and reproduced, and to fix the issues listed below. Forked at tag `1.0.4`
-(commit `3446331`); the first commit here is that source **verbatim**, so `git log`
-shows exactly what was changed and why.
+Reviewed, fixed and packaged for the Nextpad++ plugin catalog by **Andrey Letov**
+([@aletik](https://github.com/aletik)): the host message IDs, the data-loss, decompression-bomb
+and pipe-deadlock fixes, the build script and tests, and releases 1.0.5 to 1.0.8. His history is
+kept in the [staging repository](https://github.com/nextpad-plus-plus-plugins/SmartHighlightNPP.macos).
+
+This repository is built from source that can be reviewed and reproduced, and the history shows
+what changed and why. It was forked at tag `1.0.4` (commit `3446331`).
+
+## Menu and settings
+
+Plugins > SmartHighlight:
+
+| Command | Shortcut |
+|---|---|
+| Toggle SmartHighlight Panel | Cmd+Ctrl+H |
+| Phone Control (prototype)... | |
+| Extract Archive... | |
+| Clear Cisco Overlay | Cmd+Ctrl+C |
+| Install/Update Cisco Language (UDL) | |
+
+Highlighting, next/previous, presets, parsing and XML/SAML formatting are in the panel. Highlighting,
+parsing, XML formatting and extraction are also in the editor's right-click "SmartHighlight" submenu.
+
+Settings (gear in the panel):
+
+- Auto color, debug-log wrapping, hover tips, and a hint when a file looks like a Cisco log.
+- **Highlight scope:** off = one global list. On = a list per folder, or the list of the nearest
+  parent folder that already has one. "Use parent folder's list" merges a folder into its parent.
+- **After extracting, the original archive:** moved to the Trash (default), deleted, or kept.
+  Archives found inside the extracted folder are moved to the Trash; if that fails they are kept.
+- **Show diagnostic messages** in the log (off by default).
+
+Presets: panel > list-star button (SIP/CUCM, Errors, Media/DTMF, SAML/SSO, and your own saved sets).
+Files over 2 MB are highlighted around the visible window and refreshed as you scroll; next/previous
+highlight only sees that window on those files.
+
+DTMF names follow the CiscoCollab table: config `BestEffort / PreferOOB / Prefer2833 / PreferBoth`,
+method `NoDTMF / OOB / RFC2833 / OOB + RFC2833 / UnknownDTMF`.
+
+## Phone Control (prototype)
+
+Opens a floating panel that shows a Cisco IP phone's screen and sends keys through the phone's
+`/CGI/Screenshot` and `/CGI/Execute` APIs. It is based on the idea of
+[avholloway/cisco-phone-controller](https://github.com/avholloway/cisco-phone-controller) (GPL-3);
+no code was copied.
+
+- Needs the phone's web access enabled, a route to the phone, and a CUCM end or application user
+  that has the phone under Controlled Devices.
+- The phone checks the login against its Authentication URL, so that URL must be reachable from the
+  phone. Use an IP address, not a short hostname.
+- Keys, dial pad, Make Call, Run Macro, Join/Stop Audio, Display Text, and clicks on the screen for
+  softkeys and line keys. A "Last command" line shows whether the phone accepted or refused each one.
+- Tested on a CP-8811 only. That model refuses `Key:Settings`; use `Applications`.
+- A screenshot is an uncompressed bitmap, so the screen refreshes about every 8 seconds.
+- The password is stored in the macOS Keychain only if "Remember in Keychain" is ticked. For HTTPS, the
+  phone's certificate is accepted for the host you typed, since phones use self-signed certificates.
 
 ## Naming
 
@@ -48,15 +104,15 @@ catalog `display-name` is the right place to carry that context.
 ./build.sh --no-zip     # build + verify only
 ```
 
-Universal (arm64 + x86_64), deployment target 10.13, no dependencies beyond the
-system frameworks. `build.sh` fails the build unless the output is universal,
-exports exactly the five entry points, has no non-system dependencies, carries a
-real `current_version`, and zips as `<folder>/<folder>.dylib`.
+Universal (arm64 + x86_64), deployment target 10.13, built with ARC (`-fobjc-arc`), and no
+dependencies beyond the system frameworks (Cocoa, CoreFoundation, Security). `build.sh` fails the
+build unless the output is universal, exports exactly the five entry points, has no non-system
+dependencies, carries a real `current_version`, and zips as `<folder>/<folder>.dylib`.
 
 ## Test
 
 ```sh
-./test/run.sh           # 28 assertions, ~5s
+./test/run.sh           # 43 assertions, ~5s
 ```
 
 The harness includes the translation unit directly (the helpers are `static`) and
@@ -75,18 +131,22 @@ can be exercised cheaply. The shipped build uses 2 GB / 50.
 | **`current_version` stamped** | Was `0.0.0`, so Plugins Admin could not report the installed version. |
 | Build script + test harness added | Upstream had neither, so the released binary could not be reproduced from — or checked against — its source. |
 
-Not changed: the plugin's behaviour, UI, parsing, and highlighting are upstream's.
-Extraction still deletes intermediate archives it unpacked — those now go to the
-Trash too.
+Behaviour, UI, parsing and highlighting changed in 1.0.9; see
+[RELEASE_NOTES_v1.0.9.md](RELEASE_NOTES_v1.0.9.md). Settings written by earlier builds to
+`~/.notepad++/plugins/Config` are copied to the host's config folder on first start, without
+overwriting existing files.
 
 ## Security review
 
-Reviewed before forking. No network capability whatsoever: no network APIs in the
-source, no network symbols or frameworks in the binary, and no URL, domain, IP, or
-email in any of its bytes. No shell invocation (subprocesses use argv arrays and
-absolute paths), no dynamic code loading, no obfuscation. Path traversal is
-contained — `tar` refuses `..` and symlink members, `ditto` normalises them into
-the destination, and `NSDirectoryEnumerator` does not follow directory symlinks.
+The highlighter, parsers and extractor have no network capability. Phone Control is the one
+exception: it connects only to the phone address you enter, over HTTP or HTTPS, with the credentials
+you provide (Basic authentication). It stores a password only in the macOS Keychain, and only if
+you tick "Remember in Keychain". It sends no data anywhere else.
+
+Subprocesses use argv arrays and absolute paths, with no shell invocation, and there is no dynamic
+code loading or obfuscation. Path traversal in extraction is contained — `tar` refuses `..` and
+symlink members, `ditto` normalises them into the destination, and `NSDirectoryEnumerator` does
+not follow directory symlinks.
 
 ## Note: the CiscoCollab UDL could live in the UDL index instead
 
@@ -115,12 +175,14 @@ would improve the existing `Cisco.xml`). If it is, this plugin could drop the UD
 writer and its menu item, and let UDL Admin own installation, updates, dark-mode
 handling and Global Override. That is the author's call — the UDL is his work.
 
+Note: the host's built-in Normal Text language claims `.txt` (and Properties claims `.cfg`), so the
+CiscoCollab UDL does not apply to those files unless the host's `langs.xml` is edited. `.log` and
+`.gzo` are unaffected.
+
 ## Requirements
 
-Nextpad++ **1.0.8 or newer**. "Install/Update Cisco Language (UDL)" writes to
-`~/Library/Application Support/Nextpad++/userDefineLangs`, which is only the host's
-config directory from 1.0.8 onward (PR #211); on 1.0.7 that feature would write to
-a path the host does not read.
+Nextpad++ **1.0.8 or newer**. "Install/Update Cisco Language (UDL)" writes to the host's
+`userDefineLangs` folder, resolved through the host (it follows the "Settings on cloud" setting).
 
 ## License
 

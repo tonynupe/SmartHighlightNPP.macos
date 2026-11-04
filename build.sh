@@ -11,7 +11,7 @@
 set -eu
 
 NAME="SmartHighlightNPP"
-VERSION="1.0.8"
+VERSION="1.0.9"
 SRC="SmartHighlight.mm"
 OUT="build"
 STAGE="$OUT/$NAME"
@@ -24,10 +24,10 @@ rm -rf "$OUT"
 mkdir -p "$STAGE"
 
 echo "==> Compiling $SRC -> $NAME.dylib (universal arm64 + x86_64)"
-clang++ -fPIC -dynamiclib -std=c++17 -O2 -Wall -Wextra -fvisibility=hidden \
+clang++ -fPIC -dynamiclib -std=c++17 -O2 -Wall -Wextra -fvisibility=hidden -fobjc-arc \
     -mmacosx-version-min=10.13 \
     -arch arm64 -arch x86_64 \
-    -framework Cocoa -framework CoreFoundation \
+    -framework Cocoa -framework CoreFoundation -framework Security \
     -Wl,-install_name,"$NAME.dylib" \
     -Wl,-current_version,"$VERSION" \
     -Wl,-compatibility_version,1.0.0 \

@@ -57,8 +57,21 @@
 
 // Scintilla notifications (subset)
 #define SCN_UPDATEUI                2007
+#define SCN_DWELLSTART              2016
+#define SCN_DWELLEND                2017
+#define SC_UPDATE_V_SCROLL          0x4
 // Scintilla line-from-position
 #define SCI_LINEFROMPOSITION        2166
+// Visible-range, target-text and call-tip messages
+#define SCI_GETFIRSTVISIBLELINE     2152
+#define SCI_GETLINECOUNT            2154
+#define SCI_DOCLINEFROMVISIBLE      2221
+#define SCI_LINESONSCREEN           2370
+#define SCI_GETTEXTRANGE            2162
+#define SCI_CALLTIPSHOW             2200
+#define SCI_CALLTIPCANCEL           2201
+#define SCI_SETMOUSEDWELLTIME       2264
+#define SCI_GETLINEENDPOSITION      2136
 
 // Nextpad++ macOS dock panel API (host extension).
 #ifndef NPPM_DMM_REGISTERPANEL
@@ -86,12 +99,14 @@ typedef struct NppPanelInfo {
 #endif
 
 #import <Cocoa/Cocoa.h>
+#import <dlfcn.h>
+#import <Security/Security.h>
+#import <CommonCrypto/CommonDigest.h>
+#import <objc/runtime.h>
 
-// Built with manual retain/release (build.sh passes no -fobjc-arc). The pipe
-// readers below hand an object across a thread hop and retain it by hand, which
-// ARC would reject outright — so say why rather than fail cryptically.
-#if __has_feature(objc_arc)
-#error "SmartHighlight.mm expects manual retain/release; build without -fobjc-arc."
+// Built with ARC: build.sh must pass -fobjc-arc and link Security.
+#if !__has_feature(objc_arc)
+#error "SmartHighlight.mm requires -fobjc-arc."
 #endif
 
 #include <algorithm>
@@ -121,17 +136,32 @@ static inline int indicatorForStyle(int styleIndex) {
 
 static inline int rgb(int r, int g, int b) { return r | (g << 8) | (b << 16); }
 
-static const int kStyleColor[MAX_STYLES] = {
+// Default palette (used for reset)
+static const int kDefaultStyleColor[MAX_STYLES] = {
     rgb( 64, 150, 255),   // 0 Vivid blue
     rgb( 78, 196,  92),   // 1 Vivid green
     rgb(245, 154,  52),   // 2 Vivid orange
     rgb(128, 128, 128),   // 3 Neutral gray
-    rgb(235, 190,  32),   // 4 Gold (high-visibility Style 5)
+    rgb(235, 190,  32),   // 4 Gold
     rgb( 45, 190, 190),   // 5 Vivid teal
     rgb(168, 116, 238),   // 6 Vivid violet
     rgb(176, 182,  62),   // 7 Vivid olive
     rgb(228,  74,  74),   // 8 Vivid red
     rgb(204, 126, 170),   // 9 Vivid rose
+};
+
+// Mutable active palette (user-editable)
+static int kStyleColor[MAX_STYLES] = {
+    rgb( 64, 150, 255),
+    rgb( 78, 196,  92),
+    rgb(245, 154,  52),
+    rgb(128, 128, 128),
+    rgb(235, 190,  32),
+    rgb( 45, 190, 190),
+    rgb(168, 116, 238),
+    rgb(176, 182,  62),
+    rgb(228,  74,  74),
+    rgb(204, 126, 170),
 };
 
 static const char *kStyleNames[MAX_STYLES] = {
@@ -146,6 +176,22 @@ static NSColor *styleNSColor(int i) {
                                      green:((c >>  8) & 0xFF) / 255.0
                                       blue:((c >> 16) & 0xFF) / 255.0
                                      alpha:1.0];
+}
+
+// Appearance-aware color: resolves at draw time so the panel follows light/dark mode.
+static NSColor *ccDynamicColor(NSColor *light, NSColor *dark) {
+    if (@available(macOS 10.15, *)) {
+        return [NSColor colorWithName:nil dynamicProvider:^NSColor *(NSAppearance *appearance) {
+            NSAppearanceName n = [appearance bestMatchFromAppearancesWithNames:
+                                  @[NSAppearanceNameAqua, NSAppearanceNameDarkAqua]];
+            return [n isEqualToString:NSAppearanceNameDarkAqua] ? dark : light;
+        }];
+    }
+    return light;
+}
+
+static NSColor *ccRGBColor(int r, int g, int b) {
+    return [NSColor colorWithCalibratedRed:r / 255.0 green:g / 255.0 blue:b / 255.0 alpha:1.0];
 }
 
 static NSFont *ccMonoFont(CGFloat size, NSFontWeight weight) {
@@ -406,15 +452,13 @@ static bool ccRunTaskCapture(NSString *launchPath,
     dispatch_semaphore_t outDone = dispatch_semaphore_create(0);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         @autoreleasepool {
-            outData = [[[outPipe fileHandleForReading] readDataToEndOfFile] retain];
+            outData = [[outPipe fileHandleForReading] readDataToEndOfFile];
         }
         dispatch_semaphore_signal(outDone);
     });
     NSData *errData = [[errPipe fileHandleForReading] readDataToEndOfFile];
     dispatch_semaphore_wait(outDone, DISPATCH_TIME_FOREVER);
-    dispatch_release(outDone);
     [task waitUntilExit];
-    [outData autorelease];
 
     NSString *out = [[NSString alloc] initWithData:(outData ?: [NSData data]) encoding:NSUTF8StringEncoding] ?: @"";
     NSString *err = [[NSString alloc] initWithData:errData encoding:NSUTF8StringEncoding] ?: @"";
@@ -488,6 +532,76 @@ static NSString *ccPemFromDer(NSData *der) {
     return pem;
 }
 
+static NSString *ccX509NameString(NSDictionary *values, CFTypeRef oid) {
+    NSDictionary *entry = values[(__bridge id)oid];
+    NSArray *parts = entry[(__bridge id)kSecPropertyKeyValue];
+    if (![parts isKindOfClass:[NSArray class]]) return nil;
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    for (NSDictionary *p in parts) {
+        if (![p isKindOfClass:[NSDictionary class]]) continue;
+        NSString *label = p[(__bridge id)kSecPropertyKeyLabel];
+        id val = p[(__bridge id)kSecPropertyKeyValue];
+        if (![label isKindOfClass:[NSString class]] || ![val isKindOfClass:[NSString class]]) continue;
+        [out addObject:[NSString stringWithFormat:@"%@=%@", label, val]];
+    }
+    return out.count ? [out componentsJoinedByString:@", "] : nil;
+}
+
+static NSString *ccX509DateString(NSDictionary *values, CFTypeRef oid) {
+    NSDictionary *entry = values[(__bridge id)oid];
+    id val = entry[(__bridge id)kSecPropertyKeyValue];
+    NSDate *d = nil;
+    if ([val isKindOfClass:[NSDate class]])        d = val;
+    else if ([val isKindOfClass:[NSNumber class]]) d = [NSDate dateWithTimeIntervalSinceReferenceDate:[val doubleValue]];
+    if (!d) return nil;
+    NSDateFormatter *f = [[NSDateFormatter alloc] init];
+    f.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    f.timeZone = [NSTimeZone timeZoneWithAbbreviation:@"UTC"];
+    f.dateFormat = @"yyyy-MM-dd HH:mm:ss 'UTC'";
+    return [f stringFromDate:d];
+}
+
+// Decode a DER certificate with the Security framework (no subprocess/temp file).
+static NSString *ccDecodeX509SummaryFromDer(NSData *der) {
+    SecCertificateRef cert = SecCertificateCreateWithData(kCFAllocatorDefault, (__bridge CFDataRef)der);
+    if (!cert) return nil;
+
+    NSArray *keys = @[(__bridge id)kSecOIDX509V1SubjectName,
+                      (__bridge id)kSecOIDX509V1IssuerName,
+                      (__bridge id)kSecOIDX509V1ValidityNotBefore,
+                      (__bridge id)kSecOIDX509V1ValidityNotAfter,
+                      (__bridge id)kSecOIDX509V1SerialNumber];
+    CFErrorRef cfErr = NULL;
+    CFDictionaryRef raw = SecCertificateCopyValues(cert, (__bridge CFArrayRef)keys, &cfErr);
+    if (cfErr) CFRelease(cfErr);
+    CFRelease(cert);
+    if (!raw) return nil;
+    NSDictionary *values = CFBridgingRelease(raw);
+
+    NSString *subject = ccX509NameString(values, kSecOIDX509V1SubjectName);
+    NSString *issuer  = ccX509NameString(values, kSecOIDX509V1IssuerName);
+    NSString *from    = ccX509DateString(values, kSecOIDX509V1ValidityNotBefore);
+    NSString *to      = ccX509DateString(values, kSecOIDX509V1ValidityNotAfter);
+    id serialVal      = values[(__bridge id)kSecOIDX509V1SerialNumber][(__bridge id)kSecPropertyKeyValue];
+    if (!subject || !issuer || !from || !to) return nil;
+
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(der.bytes, (CC_LONG)der.length, digest);
+    NSMutableArray<NSString *> *hex = [NSMutableArray array];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++)
+        [hex addObject:[NSString stringWithFormat:@"%02X", digest[i]]];
+
+    NSMutableString *out = [NSMutableString string];
+    [out appendFormat:@"subject=%@\n", subject];
+    [out appendFormat:@"issuer=%@\n", issuer];
+    [out appendFormat:@"notBefore=%@\n", from];
+    [out appendFormat:@"notAfter=%@\n", to];
+    if ([serialVal isKindOfClass:[NSString class]])
+        [out appendFormat:@"serial=%@\n", serialVal];
+    [out appendFormat:@"sha256 Fingerprint=%@\n", [hex componentsJoinedByString:@":"]];
+    return out;
+}
+
 static NSString *ccDecodeX509SummaryFromText(NSString *text, NSString **errorText) {
     NSString *b64 = ccExtractX509Base64FromText(text);
     if (!b64 || b64.length == 0) {
@@ -502,6 +616,10 @@ static NSString *ccDecodeX509SummaryFromText(NSString *text, NSString **errorTex
         return nil;
     }
 
+    NSString *native = ccDecodeX509SummaryFromDer(der);
+    if (native.length > 0) return native;
+
+    // Fallback: openssl subprocess.
     NSString *pem = ccPemFromDer(der);
     if (!pem) {
         if (errorText) *errorText = @"Failed to convert DER certificate into PEM.";
@@ -579,9 +697,9 @@ static NSString *ccQ850CauseMeaning(int cause) {
     }
 }
 
+// Source of truth: CUCM_ENUMS from the CiscoCollab Sublime plugin (cucm_dtmf_hover).
 static NSString *ccDtmfConfigMeaning(int code) {
     switch (code) {
-        case 0: return @"Disabled";
         case 1: return @"BestEffort";
         case 2: return @"PreferOOB";
         case 3: return @"Prefer2833";
@@ -596,13 +714,21 @@ static NSString *ccDtmfMethodMeaning(int code) {
         case 1: return @"OOB";
         case 2: return @"RFC2833";
         case 3: return @"OOB + RFC2833";
-        case 4: return @"Unknown";
+        case 4: return @"UnknownDTMF";
         default: return @"Unknown";
     }
 }
 
 static NSString *ccYesNoString(int value) {
     return value ? @"Yes" : @"No";
+}
+
+// "101:8000," -> "101:8000" (drops trailing separators and surrounding spaces)
+static NSString *ccTrimPayloadSpec(const std::string &spec) {
+    NSString *s = [NSString stringWithUTF8String:spec.c_str()] ?: @"";
+    NSMutableCharacterSet *trim = [NSMutableCharacterSet whitespaceAndNewlineCharacterSet];
+    [trim addCharactersInString:@",;"];
+    return [s stringByTrimmingCharactersInSet:trim];
 }
 
 static bool ccIsLikelyBase64CertLine(const std::string &line) {
@@ -755,7 +881,7 @@ static bool ccExtractGzipFile(NSString *archivePath,
     dispatch_semaphore_t errDone = dispatch_semaphore_create(0);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         @autoreleasepool {
-            errData = [[[errPipe fileHandleForReading] readDataToEndOfFile] retain];
+            errData = [[errPipe fileHandleForReading] readDataToEndOfFile];
         }
         dispatch_semaphore_signal(errDone);
     });
@@ -772,37 +898,34 @@ static bool ccExtractGzipFile(NSString *archivePath,
             @try {
                 chunk = [outRead readDataOfLength:kCCGzipChunkBytes];
             } @catch (NSException *ex) {
-                failure = [[NSString stringWithFormat:@"Read error while decompressing %@: %@",
-                            [archivePath lastPathComponent], ex.reason ?: @"unknown"] retain];
+                failure = [NSString stringWithFormat:@"Read error while decompressing %@: %@",
+                            [archivePath lastPathComponent], ex.reason ?: @"unknown"];
                 break;
             }
             if (chunk.length == 0) break;               // EOF
 
             total += (unsigned long long)chunk.length;
             if (total > kCCMaxDecompressedBytes) {
-                failure = [[NSString stringWithFormat:
+                failure = [NSString stringWithFormat:
                             @"Refusing to expand %@: output exceeds %llu MB (possible decompression bomb).",
                             [archivePath lastPathComponent],
-                            kCCMaxDecompressedBytes / (1024ULL * 1024ULL)] retain];
+                            kCCMaxDecompressedBytes / (1024ULL * 1024ULL)];
                 break;
             }
             @try {
                 [outFile writeData:chunk];
             } @catch (NSException *ex) {
-                failure = [[NSString stringWithFormat:@"Failed writing %@: %@",
-                            outPath, ex.reason ?: @"unknown"] retain];
+                failure = [NSString stringWithFormat:@"Failed writing %@: %@",
+                            outPath, ex.reason ?: @"unknown"];
                 break;
             }
         }
     }
-    [failure autorelease];   // no-op when nil
 
     if (failure) [task terminate];
     [outRead closeFile];
     [task waitUntilExit];
     dispatch_semaphore_wait(errDone, DISPATCH_TIME_FOREVER);
-    dispatch_release(errDone);
-    [errData autorelease];
     [outFile closeFile];
 
     if (failure) {
@@ -881,6 +1004,19 @@ static bool                                         gAutoRotateColor = true;
 static uintptr_t                                    gLastParsedHandle = 0;
 static intptr_t                                     gLastParsedLineStart = -1;
 static std::string                                  gLastParsedLineText;
+static bool                                         gCallTipsEnabled = true;
+static bool                                         gAutoLanguageHint = false;
+// What to do with the original archive after a successful extraction:
+// 0 = move to Trash (default), 1 = delete permanently, 2 = keep.
+static int                                          gExtractSourceAction = 0;
+// Diagnostics ([debug] lines and "detected but not parsed" notes) are hidden unless enabled.
+static bool                                         gShowDiagnostics = false;
+
+static bool ccIsDiagnosticLine(NSString *line) {
+    return [line hasPrefix:@"[debug]"] ||
+           [line containsString:@"markers detected (use Parse"] ||
+           [line containsString:@"Certificate-like content detected but could not decode"];
+}
 static uintptr_t                                    gLastCaretHandle = 0;
 static intptr_t                                     gLastCaretLineNum = -1;
 
@@ -1012,6 +1148,47 @@ static void clearAllIndicators(NppHandle h) {
     clearIndicator(h, indicatorForStyle(i));
 }
 
+// Large documents are highlighted only around the visible window.
+static void requestDeferredApply(int retriesLeft);
+static const intptr_t kLargeDocBytes      = 2 * 1024 * 1024;
+static const int      kVisibleMarginLines = 400;
+static bool           gRangeLimited       = false;
+static intptr_t       gCoveredStart       = 0;
+static intptr_t       gCoveredEnd         = 0;
+static uintptr_t      gCoveredHandle      = 0;
+
+struct ShTextRange { intptr_t cpMin; intptr_t cpMax; char *lpstrText; };
+
+static std::string getTextRange(NppHandle h, intptr_t start, intptr_t end) {
+    if (end <= start) return {};
+    std::string buf((size_t)(end - start) + 1, '\0');
+    ShTextRange tr = {start, end, buf.data()};
+    intptr_t got = sci(h, SCI_GETTEXTRANGE, 0, (intptr_t)&tr);
+    if (got < 0) got = 0;
+    buf.resize((size_t)got);
+    return buf;
+}
+
+// Visible lines widened by a margin, snapped to line starts.
+static void visibleWindow(NppHandle h, intptr_t docLen,
+                          intptr_t &winStart, intptr_t &winEnd,
+                          intptr_t &visStart, intptr_t &visEnd) {
+    intptr_t lineCount = sci(h, SCI_GETLINECOUNT);
+    intptr_t firstDoc  = sci(h, SCI_DOCLINEFROMVISIBLE, (uintptr_t)sci(h, SCI_GETFIRSTVISIBLELINE));
+    intptr_t onScreen  = sci(h, SCI_LINESONSCREEN);
+    intptr_t lastDoc   = std::min<intptr_t>(firstDoc + onScreen + 1, lineCount);
+
+    auto lineStart = [&](intptr_t ln) -> intptr_t {
+        if (ln <= 0) return 0;
+        if (ln >= lineCount) return docLen;
+        return sci(h, SCI_POSITIONFROMLINE, (uintptr_t)ln);
+    };
+    visStart = lineStart(firstDoc);
+    visEnd   = lineStart(lastDoc);
+    winStart = lineStart(firstDoc - kVisibleMarginLines);
+    winEnd   = lineStart(lastDoc + kVisibleMarginLines);
+}
+
 static std::string getDocumentText(NppHandle h) {
     intptr_t len = sci(h, SCI_GETLENGTH);
     if (len <= 0) return {};
@@ -1022,7 +1199,265 @@ static std::string getDocumentText(NppHandle h) {
 }
 
 // JSON persistence
+static NSString *colorPalettePath() {
+    if (g_configPath.empty()) return nil;
+    NSString *base = [[NSString stringWithUTF8String:g_configPath.c_str()] stringByDeletingLastPathComponent];
+    return [base stringByAppendingPathComponent:@"SmartHighlight_palette.json"];
+}
+
+// ── Folder scoping ───────────────────────────────────────────────────────────
+// In "per folder" mode gHighlights holds the active scope's list. Scopes are
+// stored in SmartHighlight_scopes.json keyed by real folder path. The global
+// list file is left untouched and is used for unsaved/untitled buffers.
+static bool        gPerFolderScope = false;
+static void loadHighlights();
+static std::string gGlobalPath;
+static std::string gActiveScope;   // "" = global list
+
+static NSString *scopesPath() {
+    if (g_configPath.empty()) return nil;
+    NSString *base = [[NSString stringWithUTF8String:g_configPath.c_str()] stringByDeletingLastPathComponent];
+    return [base stringByAppendingPathComponent:@"SmartHighlight_scopes.json"];
+}
+
+static NSMutableDictionary *ccLoadScopes() {
+    NSString *path = scopesPath();
+    NSData *data = path ? [NSData dataWithContentsOfFile:path] : nil;
+    if (data) {
+        id root = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        id sc = [root isKindOfClass:[NSDictionary class]] ? root[@"scopes"] : nil;
+        if ([sc isKindOfClass:[NSDictionary class]]) return [sc mutableCopy];
+    }
+    return [NSMutableDictionary dictionary];
+}
+
+static void ccWriteScopes(NSDictionary *scopes) {
+    NSString *path = scopesPath();
+    if (!path) return;
+    NSData *data = [NSJSONSerialization dataWithJSONObject:@{@"scopes": scopes}
+                                                   options:NSJSONWritingPrettyPrinted error:nil];
+    if (data) [data writeToFile:path atomically:YES];
+}
+
+static NSArray *ccEntriesToArray(const std::vector<HighlightEntry> &entries) {
+    NSMutableArray *arr = [NSMutableArray arrayWithCapacity:entries.size()];
+    for (const auto &e : entries) {
+        [arr addObject:@{@"pattern":    [NSString stringWithUTF8String:e.pattern.c_str()],
+                         @"styleIndex": @(e.styleIndex),
+                         @"enabled":    @(e.enabled),
+                         @"ts":         @(e.ts)}];
+    }
+    return arr;
+}
+
+static std::vector<HighlightEntry> ccArrayToEntries(id arr) {
+    std::vector<HighlightEntry> out;
+    if (![arr isKindOfClass:[NSArray class]]) return out;
+    for (NSDictionary *d in (NSArray *)arr) {
+        if (![d isKindOfClass:[NSDictionary class]]) continue;
+        NSString *pat = d[@"pattern"];
+        if (![pat isKindOfClass:[NSString class]] || pat.length == 0) continue;
+        HighlightEntry e;
+        e.pattern    = pat.UTF8String;
+        e.styleIndex = [d[@"styleIndex"] intValue];
+        e.enabled    = [d[@"enabled"] boolValue];
+        e.ts         = [d[@"ts"] doubleValue];
+        out.push_back(e);
+    }
+    return out;
+}
+
+static void ccSaveActiveScope() {
+    NSMutableDictionary *scopes = ccLoadScopes();
+    NSString *key = [NSString stringWithUTF8String:gActiveScope.c_str()];
+    if (gHighlights.empty()) [scopes removeObjectForKey:key];
+    else scopes[key] = ccEntriesToArray(gHighlights);
+    ccWriteScopes(scopes);
+}
+
+static NSString *ccResolvedHome() {
+    return [NSHomeDirectory() stringByResolvingSymlinksInPath];
+}
+
+// Folder of the file, or the nearest ancestor that already has saved highlights
+// (so extracted sub-folders share the scope of the trace set above them).
+static std::string ccResolveScopeForPath(NSString *filePath, NSDictionary *scopes) {
+    NSString *dir = [[filePath stringByDeletingLastPathComponent] stringByResolvingSymlinksInPath];
+    NSString *home = ccResolvedHome();
+    NSString *cur = dir;
+    while (cur.length > 1 && ![cur isEqualToString:home]) {
+        id a = scopes[cur];
+        if ([a isKindOfClass:[NSArray class]] && [(NSArray *)a count] > 0)
+            return std::string(cur.UTF8String);
+        NSString *up = [cur stringByDeletingLastPathComponent];
+        if ([up isEqualToString:cur]) break;
+        cur = up;
+    }
+    return std::string(dir.UTF8String);
+}
+
+// The header's NPPM_GETFULLCURRENTPATH value is unverified for the macOS host, so
+// probe the plausible IDs (header, Windows-style, NPPMSG-based) and remember the
+// first one that returns an absolute path.
+static uint32_t gPathMsg = 0;
+static bool     gPathProbeFailed = false;
+
+static NSString *ccTryPathMessage(uint32_t msg) {
+    char buf[4096] = {};
+    g_nppData._sendMessage(g_nppData._nppHandle, msg, sizeof(buf) - 1, (intptr_t)buf);
+    if (buf[0] != '/') return nil;
+    return [NSString stringWithUTF8String:buf];
+}
+
+static NSString *ccCurrentFilePath() {
+    if (gPathMsg) {
+        NSString *p = ccTryPathMessage(gPathMsg);
+        if (p) return p;
+    }
+    static const uint32_t kCandidates[] = {
+        NPPM_GETFULLCURRENTPATH,   // header value
+        4025,                      // Windows: RUNCOMMAND_USER + FULL_CURRENT_PATH
+        2062,                      // NPPMSG + 38
+        2059,                      // NPPMSG + 35
+    };
+    for (uint32_t m : kCandidates) {
+        NSString *p = ccTryPathMessage(m);
+        if (p) { gPathMsg = m; gPathProbeFailed = false; return p; }
+    }
+    gPathProbeFailed = true;
+    return nil;
+}
+
+// Returns true when the active scope changed and gHighlights was reloaded.
+static bool ccActivateScopeForCurrentBuffer() {
+    std::string target;
+    if (gPerFolderScope) {
+        NSString *p = ccCurrentFilePath();
+        if (p) target = ccResolveScopeForPath(p, ccLoadScopes());
+    }
+    if (target == gActiveScope) return false;
+    gActiveScope = target;
+    if (target.empty()) {
+        gHighlights.clear();
+        loadHighlights();
+    } else {
+        NSString *key = [NSString stringWithUTF8String:target.c_str()];
+        gHighlights = ccArrayToEntries(ccLoadScopes()[key]);
+    }
+    return true;
+}
+
+// Merge the active scope into its parent folder's scope.
+static bool ccPromoteScopeToParent() {
+    if (!gPerFolderScope || gActiveScope.empty()) return false;
+    NSString *cur = [NSString stringWithUTF8String:gActiveScope.c_str()];
+    NSString *up = [cur stringByDeletingLastPathComponent];
+    if (up.length <= 1 || [up isEqualToString:cur] || [up isEqualToString:ccResolvedHome()]) return false;
+
+    NSMutableDictionary *scopes = ccLoadScopes();
+    std::vector<HighlightEntry> merged = ccArrayToEntries(scopes[up]);
+    for (const auto &e : gHighlights) {
+        bool dup = false;
+        for (auto &m : merged)
+            if (m.pattern == e.pattern && m.styleIndex == e.styleIndex) { dup = true; break; }
+        if (!dup) merged.push_back(e);
+    }
+    [scopes removeObjectForKey:cur];
+    scopes[up] = ccEntriesToArray(merged);
+    ccWriteScopes(scopes);
+    gActiveScope = std::string(up.UTF8String);
+    gHighlights = merged;
+    return true;
+}
+
+static NSString *ccScopeLabelText() {
+    if (!gPerFolderScope) return @"Scope: Global (all files)";
+    if (gActiveScope.empty())
+        return gPathProbeFailed ? @"Scope: Global (host returned no file path)"
+                                : @"Scope: Global (unsaved buffer)";
+    NSString *p = [NSString stringWithUTF8String:gActiveScope.c_str()];
+    NSArray<NSString *> *c = p.pathComponents;
+    NSString *tail = c.count >= 2
+        ? [NSString stringWithFormat:@"%@/%@", c[c.count - 2], c[c.count - 1]]
+        : p;
+    return [@"Scope: " stringByAppendingString:tail];
+}
+
+static NSString *settingsPath() {
+    if (g_configPath.empty()) return nil;
+    NSString *base = [[NSString stringWithUTF8String:g_configPath.c_str()] stringByDeletingLastPathComponent];
+    return [base stringByAppendingPathComponent:@"SmartHighlight_settings.json"];
+}
+
+static void saveSettings() {
+    NSString *path = settingsPath();
+    if (!path) return;
+    NSDictionary *d = @{@"autoRotateColor": @(gAutoRotateColor),
+                        @"callTips": @(gCallTipsEnabled),
+                        @"autoLanguageHint": @(gAutoLanguageHint),
+                        @"perFolderScope": @(gPerFolderScope),
+                        @"extractSourceAction": @(gExtractSourceAction),
+                        @"showDiagnostics": @(gShowDiagnostics)};
+    NSData *data = [NSJSONSerialization dataWithJSONObject:d options:NSJSONWritingPrettyPrinted error:nil];
+    if (data) [data writeToFile:path atomically:YES];
+}
+
+static void loadSettings() {
+    NSString *path = settingsPath();
+    if (!path) return;
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    if (!data) return;
+    NSDictionary *d = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![d isKindOfClass:[NSDictionary class]]) return;
+    if (d[@"autoRotateColor"])   gAutoRotateColor  = [d[@"autoRotateColor"] boolValue];
+    if (d[@"callTips"])          gCallTipsEnabled   = [d[@"callTips"] boolValue];
+    if (d[@"autoLanguageHint"])  gAutoLanguageHint  = [d[@"autoLanguageHint"] boolValue];
+    if (d[@"perFolderScope"])    gPerFolderScope    = [d[@"perFolderScope"] boolValue];
+    if (d[@"showDiagnostics"])   gShowDiagnostics  = [d[@"showDiagnostics"] boolValue];
+    if (d[@"extractSourceAction"]) {
+        int a = [d[@"extractSourceAction"] intValue];
+        gExtractSourceAction = (a >= 0 && a <= 2) ? a : 0;
+    }
+}
+
+static void savePalette() {
+    NSString *path = colorPalettePath();
+    if (!path) return;
+    NSMutableArray *arr = [NSMutableArray arrayWithCapacity:MAX_STYLES];
+    for (int i = 0; i < MAX_STYLES; i++) {
+        int c = kStyleColor[i];
+        [arr addObject:@{
+            @"r": @(c & 0xFF),
+            @"g": @((c >> 8) & 0xFF),
+            @"b": @((c >> 16) & 0xFF),
+        }];
+    }
+    NSData *data = [NSJSONSerialization dataWithJSONObject:arr options:NSJSONWritingPrettyPrinted error:nil];
+    if (data) [data writeToFile:path atomically:YES];
+}
+
+static void loadPalette() {
+    NSString *path = colorPalettePath();
+    if (!path) return;
+    NSData *data = [NSData dataWithContentsOfFile:path];
+    if (!data) return;
+    NSArray *arr = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![arr isKindOfClass:[NSArray class]] || arr.count < MAX_STYLES) return;
+    for (int i = 0; i < MAX_STYLES; i++) {
+        NSDictionary *d = arr[i];
+        if (![d isKindOfClass:[NSDictionary class]]) continue;
+        int r = [d[@"r"] intValue], g = [d[@"g"] intValue], b = [d[@"b"] intValue];
+        kStyleColor[i] = rgb(r, g, b);
+    }
+}
+
+static void loadHighlights();
+
 static void saveHighlights() {
+    if (gPerFolderScope && !gActiveScope.empty() && g_configPath == gGlobalPath) {
+        ccSaveActiveScope();
+        return;
+    }
     @autoreleasepool {
         NSMutableArray *arr = [NSMutableArray arrayWithCapacity:gHighlights.size()];
         for (const auto &e : gHighlights) {
@@ -1172,10 +1607,17 @@ static void ccClearNativeLanguageFromCurrentDocument() {
         clearIndicator(h, CC_IND_BASE + i);
 }
 
+static void applyAllHighlights();
+
 static void applySingleHighlight(int indicator, const std::string &pattern) {
     NppHandle h = curScintilla();
     if (!h || pattern.empty()) return;
     setupIndicators(h);
+
+    if (sci(h, SCI_GETLENGTH) > kLargeDocBytes) {
+        applyAllHighlights();
+        return;
+    }
 
     std::string doc = getDocumentText(h);
     if (doc.empty()) return;
@@ -1201,7 +1643,20 @@ static void applyAllHighlights() {
     }
     if (jobs->empty()) return;
 
-    auto docPtr = std::make_shared<std::string>(getDocumentText(h));
+    auto docPtr = std::make_shared<std::string>();
+    intptr_t docLen = sci(h, SCI_GETLENGTH);
+    intptr_t base = 0;
+    if (docLen > kLargeDocBytes) {
+        intptr_t vs, ve;
+        visibleWindow(h, docLen, base, gCoveredEnd, vs, ve);
+        gCoveredStart  = base;
+        gCoveredHandle = (uintptr_t)h;
+        gRangeLimited  = true;
+        *docPtr = getTextRange(h, gCoveredStart, gCoveredEnd);
+    } else {
+        gRangeLimited = false;
+        *docPtr = getDocumentText(h);
+    }
     if (docPtr->empty()) return;
 
     int ticket = gApplyTicket.fetch_add(1) + 1;
@@ -1222,9 +1677,23 @@ static void applyAllHighlights() {
             if (ticket != gApplyTicket.load()) return;
             for (const auto &r : results)
                 for (const auto &range : r.second)
-                    fillRange(h, r.first, range.first, range.second);
+                    fillRange(h, r.first, range.first + base, range.second);
         });
     });
+}
+
+// Re-apply when the user scrolls outside the highlighted window of a large doc.
+static void ccMaybeRefreshForScroll(NppHandle h) {
+    if (!gRangeLimited || !h) return;
+    intptr_t docLen = sci(h, SCI_GETLENGTH);
+    if (docLen <= kLargeDocBytes) return;
+    intptr_t ws, we, vs, ve;
+    visibleWindow(h, docLen, ws, we, vs, ve);
+    bool differentView = (gCoveredHandle != (uintptr_t)h);
+    bool needLeft  = vs < gCoveredStart && gCoveredStart > 0;
+    bool needRight = ve > gCoveredEnd && gCoveredEnd < docLen;
+    if (differentView || needLeft || needRight)
+        requestDeferredApply(1);
 }
 
 // Navigation
@@ -1290,6 +1759,115 @@ static bool gotoPatternHighlight(bool forward, const std::string &pattern) {
     return true;
 }
 
+// ── Named presets ────────────────────────────────────────────────────────────
+// User presets live as .cch files in <plugins config dir>/SmartHighlight_presets/.
+struct BuiltinPreset {
+    const char *name;
+    std::vector<std::pair<std::string, int>> items;   // pattern, style index
+};
+
+static const std::vector<BuiltinPreset> &ccBuiltinPresets() {
+    static const std::vector<BuiltinPreset> kPresets = {
+        {"SIP / CUCM signaling", {
+            {"INVITE", 0}, {"REGISTER", 1}, {"BYE", 2}, {"CANCEL", 8},
+            {"SIP/2\\.0 [45][0-9][0-9]", 8}, {"Reason: Q\\.850", 4},
+            {"Call-ID", 5}, {"User-Agent", 3}}},
+        {"Errors and failures", {
+            {"ERROR", 8}, {"Error", 8}, {"Failed", 2}, {"failed", 2},
+            {"Exception", 8}, {"timeout", 4}, {"Timeout", 4},
+            {"SdlError", 9}, {"AppError", 9}}},
+        {"Media and DTMF", {
+            {"party1DTMF", 0}, {"party2DTMF", 6}, {"MTPInsertionReason", 4},
+            {"MTPNeededDueToDTMFCapMismatch", 8}, {"telephone-event", 5},
+            {"m=audio", 1}, {"KPML", 2}}},
+        {"SAML / SSO", {
+            {"AuthnRequest", 0}, {"InResponseTo", 1}, {"SingleSignOnService", 2},
+            {"AssertionConsumerService", 6}, {"X509Certificate", 4},
+            {"idpEntityID", 5}, {"spEntityID", 7}}},
+    };
+    return kPresets;
+}
+
+static NSString *ccPresetsDir() {
+    if (g_configPath.empty()) return nil;
+    NSString *base = [[NSString stringWithUTF8String:g_configPath.c_str()] stringByDeletingLastPathComponent];
+    return [base stringByAppendingPathComponent:@"SmartHighlight_presets"];
+}
+
+static NSArray<NSString *> *ccUserPresetNames() {
+    NSString *dir = ccPresetsDir();
+    if (!dir) return @[];
+    NSArray<NSString *> *files = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:dir error:nil];
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    for (NSString *f in files) {
+        if ([[f pathExtension] caseInsensitiveCompare:@"cch"] == NSOrderedSame)
+            [names addObject:[f stringByDeletingPathExtension]];
+    }
+    return [names sortedArrayUsingSelector:@selector(localizedCaseInsensitiveCompare:)];
+}
+
+static NSString *ccPresetPath(NSString *name) {
+    NSString *dir = ccPresetsDir();
+    if (!dir || name.length == 0) return nil;
+    return [dir stringByAppendingPathComponent:[name stringByAppendingPathExtension:@"cch"]];
+}
+
+static NSString *ccSanitizePresetName(NSString *raw) {
+    NSMutableCharacterSet *ok = [[NSCharacterSet alphanumericCharacterSet] mutableCopy];
+    [ok addCharactersInString:@" -_."];
+    NSMutableString *out = [NSMutableString string];
+    for (NSUInteger i = 0; i < raw.length; i++) {
+        unichar c = [raw characterAtIndex:i];
+        if ([ok characterIsMember:c]) [out appendFormat:@"%C", c];
+    }
+    NSString *trimmed = [out stringByTrimmingCharactersInSet:
+                         [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    while ([trimmed hasPrefix:@"."]) trimmed = [trimmed substringFromIndex:1];
+    return trimmed.length ? trimmed : nil;
+}
+
+// Merge incoming entries into the working list; returns the number actually added.
+static int ccMergeEntries(const std::vector<HighlightEntry> &incoming, bool replace) {
+    if (replace) gHighlights.clear();
+    int added = 0;
+    for (const auto &in : incoming) {
+        bool dup = false;
+        for (auto &e : gHighlights) {
+            if (e.pattern == in.pattern && e.styleIndex == in.styleIndex) {
+                e.enabled = true;
+                dup = true;
+                break;
+            }
+        }
+        if (!dup) { gHighlights.push_back(in); added++; }
+    }
+    saveHighlights();
+    return added;
+}
+
+static std::vector<HighlightEntry> ccEntriesFromBuiltin(const BuiltinPreset &p) {
+    std::vector<HighlightEntry> out;
+    for (const auto &it : p.items) {
+        HighlightEntry e;
+        e.pattern    = it.first;
+        e.styleIndex = it.second;
+        e.enabled    = true;
+        e.ts         = (double)std::time(nullptr);
+        out.push_back(e);
+    }
+    return out;
+}
+
+static std::vector<HighlightEntry> ccEntriesFromFile(NSString *path, bool *ok) {
+    std::vector<HighlightEntry> saved = gHighlights;
+    gHighlights.clear();
+    importFromPath(path.UTF8String);
+    std::vector<HighlightEntry> loaded = gHighlights;
+    gHighlights = saved;
+    if (ok) *ok = !loaded.empty();
+    return loaded;
+}
+
 // Custom NSTableView that handles DEL key for deleting rows
 @interface CustomHighlightTableView : NSTableView
 @property (assign) NSObject *deleteDelegate;
@@ -1329,6 +1907,10 @@ static bool gotoPatternHighlight(bool forward, const std::string &pattern) {
 @property (strong) NSButton           *btnAutoColor;
 @property (strong) NSButton           *btnSamlFormat;
 @property (strong) NSButton           *btnExtractNested;
+@property (strong) NSButton           *btnSettings;
+@property (strong) NSButton           *btnPresets;
+@property (strong) NSTextField        *scopeLabel;
+@property (strong) NSPopover          *settingsPopover;
 @property (strong) NSTextView         *debugTextView;
 @property (assign) BOOL               debugWrapEnabled;
 
@@ -1346,6 +1928,12 @@ static bool gotoPatternHighlight(bool forward, const std::string &pattern) {
 - (void)appendParserField:(NSString *)tag key:(NSString *)key value:(NSString *)value;
 - (void)updateDebugWrapUI;
 - (BOOL)autoParseRelevantAtPosition:(intptr_t)pos inHandle:(NppHandle)h;
+- (void)addHighlightWithStyle:(int)styleIdx rotate:(BOOL)rotate;
+- (void)refreshScopeUI;
+- (void)quickHighlight:(NSMenuItem *)item;
+- (void)loadBuiltinPresetIndex:(NSInteger)idx replace:(BOOL)replace;
+- (void)loadUserPresetNamed:(NSString *)name replace:(BOOL)replace;
+- (void)saveCurrentAsPresetNamed:(NSString *)name;
 @end
 
 @implementation CCPanelController
@@ -1398,7 +1986,7 @@ static bool gotoPatternHighlight(bool forward, const std::string &pattern) {
                         range:NSMakeRange(0, 1)];
         NSAttributedString *nameStr =
             [[NSAttributedString alloc] initWithString:colorName
-                                            attributes:@{NSForegroundColorAttributeName: [NSColor blackColor]}];
+                                            attributes:@{NSForegroundColorAttributeName: [NSColor labelColor]}];
         [attrStr appendAttributedString:nameStr];
 
         [_colorDropdown addItemWithTitle:colorName];
@@ -1415,6 +2003,16 @@ static bool gotoPatternHighlight(bool forward, const std::string &pattern) {
     _btnAutoColor.toolTip = @"Automatically advance to the next color on each Add";
     _btnAutoColor.state = gAutoRotateColor ? NSControlStateValueOn : NSControlStateValueOff;
     _btnAutoColor.translatesAutoresizingMaskIntoConstraints = NO;
+
+    _btnSettings = [self makeIconButton:@"gearshape"
+                               fallback:@"Settings"
+                                 action:@selector(actionShowSettings:)
+                                    tip:@"Plugin settings"];
+
+    _btnPresets = [self makeIconButton:@"list.star"
+                              fallback:@"Sets"
+                                action:@selector(actionShowPresets:)
+                                   tip:@"Highlight presets (load / save)"];
 
     NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSZeroRect];
     scroll.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1519,7 +2117,9 @@ static bool gotoPatternHighlight(bool forward, const std::string &pattern) {
         _btnNew,
         _btnSelAll,
         _btnUnselAll,
-        _btnRefresh
+        _btnRefresh,
+        _btnPresets,
+        _btnSettings
     ]];
     topRow.spacing = 4;
     topRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
@@ -1534,7 +2134,6 @@ static bool gotoPatternHighlight(bool forward, const std::string &pattern) {
         _btnExtractNested,
         _btnDebugParse,
         _btnSamlFormat,
-        _btnDebugWrap,
         _btnDebugClear
     ]];
     bottomRow.spacing = 4;
@@ -1549,7 +2148,7 @@ static bool gotoPatternHighlight(bool forward, const std::string &pattern) {
     debugScroll.autohidesScrollers = YES;
     debugScroll.scrollerStyle = NSScrollerStyleOverlay;
     debugScroll.drawsBackground = YES;
-    debugScroll.backgroundColor = [NSColor colorWithCalibratedWhite:0.98 alpha:1.0];
+    debugScroll.backgroundColor = [NSColor textBackgroundColor];
 
     _debugTextView = [[NSTextView alloc] initWithFrame:NSZeroRect];
     _debugTextView.editable = NO;
@@ -1560,7 +2159,7 @@ static bool gotoPatternHighlight(bool forward, const std::string &pattern) {
     _debugTextView.automaticQuoteSubstitutionEnabled = NO;
     _debugTextView.automaticDashSubstitutionEnabled = NO;
     _debugTextView.automaticTextReplacementEnabled = NO;
-    _debugTextView.backgroundColor = [NSColor colorWithCalibratedWhite:0.98 alpha:1.0];
+    _debugTextView.backgroundColor = [NSColor textBackgroundColor];
     _debugTextView.horizontallyResizable = YES;
     _debugTextView.verticallyResizable = YES;
     if (_debugTextView.textContainer) {
@@ -1571,7 +2170,7 @@ static bool gotoPatternHighlight(bool forward, const std::string &pattern) {
     self.debugWrapEnabled = NO;
     [self updateDebugWrapUI];
 
-    _debugTextView.string = @"[debug] SmartHighlight debug panel ready\n";
+    _debugTextView.string = gShowDiagnostics ? @"[debug] SmartHighlight debug panel ready\n" : @"";
     debugScroll.documentView = _debugTextView;
 
     NSView *tableContainer = [[NSView alloc] initWithFrame:NSZeroRect];
@@ -1602,6 +2201,13 @@ static bool gotoPatternHighlight(bool forward, const std::string &pattern) {
     [split addArrangedSubview:debugContainer];
 
     [cv addSubview:topRow];
+    _scopeLabel = [NSTextField labelWithString:ccScopeLabelText()];
+    _scopeLabel.font = [NSFont systemFontOfSize:11];
+    _scopeLabel.textColor = [NSColor secondaryLabelColor];
+    _scopeLabel.lineBreakMode = NSLineBreakByTruncatingHead;
+    _scopeLabel.toolTip = @"Folder whose keyword list is active (Settings > Highlight scope)";
+    _scopeLabel.translatesAutoresizingMaskIntoConstraints = NO;
+    [cv addSubview:_scopeLabel];
     [cv addSubview:split];
     [cv addSubview:bottomRow];
 
@@ -1611,9 +2217,13 @@ static bool gotoPatternHighlight(bool forward, const std::string &pattern) {
         [topRow.topAnchor constraintEqualToAnchor:cv.topAnchor constant:6],
         [topRow.heightAnchor constraintEqualToConstant:30],
 
+        [_scopeLabel.leadingAnchor constraintEqualToAnchor:cv.leadingAnchor constant:8],
+        [_scopeLabel.trailingAnchor constraintEqualToAnchor:cv.trailingAnchor constant:-8],
+        [_scopeLabel.topAnchor constraintEqualToAnchor:topRow.bottomAnchor constant:4],
+
         [split.leadingAnchor constraintEqualToAnchor:cv.leadingAnchor constant:6],
         [split.trailingAnchor constraintEqualToAnchor:cv.trailingAnchor constant:-6],
-        [split.topAnchor constraintEqualToAnchor:topRow.bottomAnchor constant:6],
+        [split.topAnchor constraintEqualToAnchor:_scopeLabel.bottomAnchor constant:4],
 
         [bottomRow.leadingAnchor constraintEqualToAnchor:cv.leadingAnchor constant:6],
         [bottomRow.trailingAnchor constraintEqualToAnchor:cv.trailingAnchor constant:-6],
@@ -1723,6 +2333,15 @@ static bool gotoPatternHighlight(bool forward, const std::string &pattern) {
 // Button actions
 
 - (void)actionAdd:(id)sender {
+    (void)sender;
+    [self addHighlightWithStyle:[self selectedStyleIndex] rotate:YES];
+}
+
+- (void)quickHighlight:(NSMenuItem *)item {
+    [self addHighlightWithStyle:(int)item.tag rotate:NO];
+}
+
+- (void)addHighlightWithStyle:(int)styleIdx rotate:(BOOL)rotate {
     NppHandle h = curScintilla();
     if (!h) return;
     intptr_t selS = sci(h, SCI_GETSELECTIONSTART);
@@ -1748,8 +2367,6 @@ static bool gotoPatternHighlight(bool forward, const std::string &pattern) {
         std::regex(R"([-\[\]{}()*+?.,\\^$|#\s])"),
         R"(\$&)");
 
-    int styleIdx = [self selectedStyleIndex];
-
     // Re-enable existing entry with same pattern+style
     for (auto &e : gHighlights) {
         if (e.pattern == pattern && e.styleIndex == styleIdx) {
@@ -1774,7 +2391,7 @@ static bool gotoPatternHighlight(bool forward, const std::string &pattern) {
     applySingleHighlight(indicatorForStyle(styleIdx), pattern);
 
     // Auto-rotate: advance dropdown to next style after each successful Add.
-    if (gAutoRotateColor) {
+    if (rotate && gAutoRotateColor) {
         int next = (styleIdx + 1) % MAX_STYLES;
         [_colorDropdown selectItemAtIndex:next];
     }
@@ -1826,6 +2443,7 @@ static bool gotoPatternHighlight(bool forward, const std::string &pattern) {
 
 - (void)appendDebugLine:(NSString *)line {
     if (!line) return;
+    if (!gShowDiagnostics && ccIsDiagnosticLine(line)) return;
     dispatch_async(dispatch_get_main_queue(), ^{
         if (!_debugTextView) return;
 
@@ -1834,7 +2452,7 @@ static bool gotoPatternHighlight(bool forward, const std::string &pattern) {
         para.lineSpacing = 2.0;
 
         NSMutableDictionary *baseAttrs = [@{
-            NSForegroundColorAttributeName: [NSColor colorWithCalibratedWhite:0.13 alpha:1.0],
+            NSForegroundColorAttributeName: [NSColor labelColor],
             NSFontAttributeName: monoFont,
             NSParagraphStyleAttributeName: para
         } mutableCopy];
@@ -1847,18 +2465,18 @@ static bool gotoPatternHighlight(bool forward, const std::string &pattern) {
         if ([line hasPrefix:@"["] && closeBracket.location != NSNotFound) {
             NSRange tagRange = NSMakeRange(0, closeBracket.location + 1);
             NSString *tag = [[line substringWithRange:tagRange] lowercaseString];
-            NSColor *tagColor = [NSColor colorWithCalibratedRed:0.27 green:0.38 blue:0.55 alpha:1.0];
+            NSColor *tagColor = ccDynamicColor(ccRGBColor(69, 97, 140), ccRGBColor(140, 170, 215));
 
             if ([tag containsString:@"[cert]"]) {
-                tagColor = [NSColor colorWithCalibratedRed:0.15 green:0.45 blue:0.28 alpha:1.0];
+                tagColor = ccDynamicColor(ccRGBColor(38, 115, 71), ccRGBColor(110, 205, 150));
             } else if ([tag containsString:@"[dtmf]"]) {
-                tagColor = [NSColor colorWithCalibratedRed:0.13 green:0.33 blue:0.68 alpha:1.0];
+                tagColor = ccDynamicColor(ccRGBColor(33, 84, 173), ccRGBColor(120, 170, 255));
             } else if ([tag containsString:@"[extract]"]) {
-                tagColor = [NSColor colorWithCalibratedRed:0.55 green:0.35 blue:0.09 alpha:1.0];
+                tagColor = ccDynamicColor(ccRGBColor(140, 89, 23), ccRGBColor(235, 180, 100));
             } else if ([tag containsString:@"[sip]"]) {
-                tagColor = [NSColor colorWithCalibratedRed:0.58 green:0.16 blue:0.44 alpha:1.0];
+                tagColor = ccDynamicColor(ccRGBColor(148, 41, 112), ccRGBColor(225, 140, 200));
             } else if ([tag containsString:@"[debug]"]) {
-                tagColor = [NSColor colorWithCalibratedRed:0.35 green:0.35 blue:0.35 alpha:1.0];
+                tagColor = [NSColor secondaryLabelColor];
             }
 
             [entry addAttribute:NSForegroundColorAttributeName value:tagColor range:tagRange];
@@ -1901,9 +2519,291 @@ static bool gotoPatternHighlight(bool forward, const std::string &pattern) {
 
 - (void)actionToggleAutoColor:(id)sender {
     (void)sender;
+    // Works whether called from _btnAutoColor or the popover checkbox (tag 100)
     NSButton *btn = (NSButton *)sender;
-    if ([btn isKindOfClass:[NSButton class]])
+    if ([btn isKindOfClass:[NSButton class]]) {
         gAutoRotateColor = (btn.state == NSControlStateValueOn);
+        saveSettings();
+    }
+}
+
+- (void)actionToggleCallTips:(id)sender {
+    if ([sender isKindOfClass:[NSButton class]]) {
+        gCallTipsEnabled = (((NSButton *)sender).state == NSControlStateValueOn);
+        saveSettings();
+    }
+}
+
+- (void)actionToggleAutoLang:(id)sender {
+    if ([sender isKindOfClass:[NSButton class]]) {
+        gAutoLanguageHint = (((NSButton *)sender).state == NSControlStateValueOn);
+        saveSettings();
+    }
+}
+
+- (void)refreshScopeUI {
+    _scopeLabel.stringValue = ccScopeLabelText();
+    [self reloadTable];
+}
+
+- (void)actionTogglePerFolder:(id)sender {
+    if (![sender isKindOfClass:[NSButton class]]) return;
+    bool on = (((NSButton *)sender).state == NSControlStateValueOn);
+    if (on == gPerFolderScope) return;
+    if (!on) saveHighlights();            // persist the active folder before leaving
+    gPerFolderScope = on;
+    gActiveScope.clear();
+    saveSettings();
+    if (on) {
+        ccActivateScopeForCurrentBuffer();
+    } else {
+        gHighlights.clear();
+        loadHighlights();
+    }
+    [self refreshScopeUI];
+    applyAllHighlights();
+}
+
+- (void)actionToggleDiagnostics:(id)sender {
+    if ([sender isKindOfClass:[NSButton class]]) {
+        gShowDiagnostics = (((NSButton *)sender).state == NSControlStateValueOn);
+        saveSettings();
+    }
+}
+
+- (void)actionExtractSourceChanged:(NSPopUpButton *)sender {
+    NSInteger i = sender.indexOfSelectedItem;
+    gExtractSourceAction = (i >= 0 && i <= 2) ? (int)i : 0;
+    saveSettings();
+}
+
+- (void)actionUseParentScope:(id)sender {
+    (void)sender;
+    if (!ccPromoteScopeToParent()) {
+        [self appendDebugLine:@"[debug] No parent scope available (per-folder mode needed, and not at home/root)."];
+        return;
+    }
+    [self refreshScopeUI];
+    applyAllHighlights();
+    [self appendDebugLine:[NSString stringWithFormat:@"[debug] Merged into parent scope: %@", ccScopeLabelText()]];
+}
+
+- (void)actionDebugWrapToggle:(id)sender {
+    (void)sender;
+    self.debugWrapEnabled = !self.debugWrapEnabled;
+    [self updateDebugWrapUI];
+}
+
+- (void)actionShowSettings:(id)sender {
+    (void)sender;
+
+    // Rebuild popover every time so color wells reflect current palette
+    _settingsPopover = [[NSPopover alloc] init];
+    _settingsPopover.behavior = NSPopoverBehaviorTransient;
+
+    // ── Title ──────────────────────────────────────────────────────────
+    NSTextField *titleLabel = [NSTextField labelWithString:@"SmartHighlight Settings"];
+    titleLabel.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
+
+    // ── Checkboxes ─────────────────────────────────────────────────────
+    NSButton *chkAutoColor = [NSButton checkboxWithTitle:@"Auto color — advance color on each Add"
+                                                  target:self
+                                                  action:@selector(actionToggleAutoColor:)];
+    chkAutoColor.font  = [NSFont systemFontOfSize:12];
+    chkAutoColor.tag   = 100;
+    chkAutoColor.state = gAutoRotateColor ? NSControlStateValueOn : NSControlStateValueOff;
+
+    NSButton *chkWrap = [NSButton checkboxWithTitle:@"Wrap lines in debug panel"
+                                             target:self
+                                             action:@selector(actionDebugWrapToggle:)];
+    chkWrap.font  = [NSFont systemFontOfSize:12];
+    chkWrap.tag   = 101;
+    chkWrap.state = self.debugWrapEnabled ? NSControlStateValueOn : NSControlStateValueOff;
+
+    // ── Separator 1 ────────────────────────────────────────────────────
+    NSButton *chkTips = [NSButton checkboxWithTitle:@"Hover tips (Q.850 / DTMF meaning)"
+                                             target:self
+                                             action:@selector(actionToggleCallTips:)];
+    chkTips.font  = [NSFont systemFontOfSize:12];
+    chkTips.state = gCallTipsEnabled ? NSControlStateValueOn : NSControlStateValueOff;
+
+    NSButton *chkLang = [NSButton checkboxWithTitle:@"Suggest CiscoCollab language on Cisco logs"
+                                             target:self
+                                             action:@selector(actionToggleAutoLang:)];
+    chkLang.font  = [NSFont systemFontOfSize:12];
+    chkLang.state = gAutoLanguageHint ? NSControlStateValueOn : NSControlStateValueOff;
+
+    NSButton *chkScope = [NSButton checkboxWithTitle:@"Highlight scope: per folder (off = global)"
+                                              target:self
+                                              action:@selector(actionTogglePerFolder:)];
+    chkScope.font  = [NSFont systemFontOfSize:12];
+    chkScope.state = gPerFolderScope ? NSControlStateValueOn : NSControlStateValueOff;
+
+    NSButton *btnParent = [NSButton buttonWithTitle:@"Use parent folder's list"
+                                             target:self
+                                             action:@selector(actionUseParentScope:)];
+    btnParent.font = [NSFont systemFontOfSize:11];
+    btnParent.bezelStyle = NSBezelStyleRounded;
+    btnParent.toolTip = @"Merge this folder's keywords into its parent folder and use that list from now on";
+
+    NSButton *chkDiag = [NSButton checkboxWithTitle:@"Show diagnostic messages in the log"
+                                             target:self
+                                             action:@selector(actionToggleDiagnostics:)];
+    chkDiag.font  = [NSFont systemFontOfSize:12];
+    chkDiag.state = gShowDiagnostics ? NSControlStateValueOn : NSControlStateValueOff;
+    chkDiag.toolTip = @"Off: the log shows only extraction progress and parser results.";
+
+    NSTextField *extractLbl = [NSTextField labelWithString:@"After extracting, the original archive:"];
+    extractLbl.font = [NSFont systemFontOfSize:12];
+    NSPopUpButton *extractPop = [[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO];
+    [extractPop addItemsWithTitles:@[@"Is moved to the Trash", @"Is deleted permanently", @"Is kept"]];
+    [extractPop selectItemAtIndex:gExtractSourceAction];
+    extractPop.font = [NSFont systemFontOfSize:12];
+    extractPop.target = self;
+    extractPop.action = @selector(actionExtractSourceChanged:);
+    extractPop.toolTip = @"Nested archives inside the extracted folder are always removed; only the file you selected follows this setting.";
+
+    NSBox *sep1 = [[NSBox alloc] init];
+    sep1.boxType = NSBoxSeparator;
+
+    // ── Color palette ──────────────────────────────────────────────────
+    NSTextField *paletteLabel = [NSTextField labelWithString:@"Highlight Colors  (click to edit)"];
+    paletteLabel.font = [NSFont systemFontOfSize:12 weight:NSFontWeightSemibold];
+
+    // Build two rows of 5 color wells each
+    NSMutableArray *row1Wells = [NSMutableArray array];
+    NSMutableArray *row2Wells = [NSMutableArray array];
+
+    for (int i = 0; i < MAX_STYLES; i++) {
+        NSColorWell *well = [[NSColorWell alloc] initWithFrame:NSMakeRect(0, 0, 34, 34)];
+        well.color = styleNSColor(i);
+        well.tag   = 200 + i;
+        well.target = self;
+        well.action = @selector(actionColorWellChanged:);
+        well.toolTip = [NSString stringWithUTF8String:kStyleNames[i]];
+
+        // Label below color well
+        NSTextField *nameLbl = [NSTextField labelWithString:[NSString stringWithUTF8String:kStyleNames[i]]];
+        nameLbl.font      = [NSFont systemFontOfSize:9];
+        nameLbl.alignment = NSTextAlignmentCenter;
+
+        NSStackView *cell = [NSStackView stackViewWithViews:@[well, nameLbl]];
+        cell.orientation = NSUserInterfaceLayoutOrientationVertical;
+        cell.spacing     = 2;
+        cell.alignment   = NSLayoutAttributeCenterX;
+
+        if (i < 5) [row1Wells addObject:cell];
+        else       [row2Wells addObject:cell];
+    }
+
+    NSStackView *wellRow1 = [NSStackView stackViewWithViews:row1Wells];
+    wellRow1.spacing     = 6;
+    wellRow1.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    wellRow1.distribution = NSStackViewDistributionFillEqually;
+
+    NSStackView *wellRow2 = [NSStackView stackViewWithViews:row2Wells];
+    wellRow2.spacing     = 6;
+    wellRow2.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    wellRow2.distribution = NSStackViewDistributionFillEqually;
+
+    // ── Reset button ───────────────────────────────────────────────────
+    NSBox *sep2 = [[NSBox alloc] init];
+    sep2.boxType = NSBoxSeparator;
+
+    NSButton *btnReset = [NSButton buttonWithTitle:@"Reset to Defaults"
+                                            target:self
+                                            action:@selector(actionResetPalette:)];
+    btnReset.font = [NSFont systemFontOfSize:11];
+    btnReset.bezelStyle = NSBezelStyleRounded;
+
+    NSStackView *resetRow = [NSStackView stackViewWithViews:@[btnReset]];
+    resetRow.orientation = NSUserInterfaceLayoutOrientationHorizontal;
+    resetRow.distribution = NSStackViewDistributionGravityAreas;
+
+    // ── Main stack ─────────────────────────────────────────────────────
+    NSBox *sep0 = [[NSBox alloc] init];
+    sep0.boxType = NSBoxSeparator;
+
+    NSStackView *stack = [NSStackView stackViewWithViews:@[
+        titleLabel, sep0,
+        chkAutoColor, chkWrap, chkTips, chkLang, chkScope, btnParent, chkDiag, extractLbl, extractPop,
+        sep1,
+        paletteLabel, wellRow1, wellRow2,
+        sep2, resetRow
+    ]];
+    stack.orientation  = NSUserInterfaceLayoutOrientationVertical;
+    stack.alignment    = NSLayoutAttributeLeading;
+    stack.spacing      = 8;
+    stack.edgeInsets   = NSEdgeInsetsMake(14, 16, 14, 16);
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+
+    NSView *contentView = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 380, 490)];
+    [contentView addSubview:stack];
+    [NSLayoutConstraint activateConstraints:@[
+        [stack.topAnchor      constraintEqualToAnchor:contentView.topAnchor],
+        [stack.leadingAnchor  constraintEqualToAnchor:contentView.leadingAnchor],
+        [stack.trailingAnchor constraintEqualToAnchor:contentView.trailingAnchor],
+        [stack.bottomAnchor   constraintEqualToAnchor:contentView.bottomAnchor],
+    ]];
+
+    NSViewController *vc = [[NSViewController alloc] init];
+    vc.view = contentView;
+    _settingsPopover.contentViewController = vc;
+
+    [_settingsPopover showRelativeToRect:_btnSettings.bounds
+                                  ofView:_btnSettings
+                           preferredEdge:NSRectEdgeMaxY];
+}
+
+- (void)actionColorWellChanged:(NSColorWell *)sender {
+    int idx = (int)(sender.tag - 200);
+    if (idx < 0 || idx >= MAX_STYLES) return;
+    NSColor *c = [sender.color colorUsingColorSpace:[NSColorSpace deviceRGBColorSpace]];
+    if (!c) return;
+    int r = (int)(c.redComponent   * 255);
+    int g = (int)(c.greenComponent * 255);
+    int b = (int)(c.blueComponent  * 255);
+    kStyleColor[idx] = rgb(r, g, b);
+    savePalette();
+    // Update indicators and dropdown swatch on both views
+    setupIndicators(g_nppData._scintillaMainHandle);
+    setupIndicators(g_nppData._scintillaSecondHandle);
+    applyAllHighlights();
+    // Refresh the color dot in the dropdown
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self refreshDropdownColors];
+    });
+}
+
+- (void)actionResetPalette:(id)sender {
+    (void)sender;
+    for (int i = 0; i < MAX_STYLES; i++)
+        kStyleColor[i] = kDefaultStyleColor[i];
+    savePalette();
+    setupIndicators(g_nppData._scintillaMainHandle);
+    setupIndicators(g_nppData._scintillaSecondHandle);
+    applyAllHighlights();
+    [self refreshDropdownColors];
+    // Reopen to reflect new colors
+    [_settingsPopover close];
+    [self actionShowSettings:sender];
+}
+
+- (void)refreshDropdownColors {
+    for (int i = 0; i < MAX_STYLES; i++) {
+        NSMenuItem *item = [_colorDropdown itemAtIndex:i];
+        if (!item) continue;
+        NSMutableAttributedString *attrStr = [[NSMutableAttributedString alloc] initWithString:@"● "];
+        [attrStr addAttribute:NSForegroundColorAttributeName
+                        value:styleNSColor(i)
+                        range:NSMakeRange(0, 1)];
+        NSString *name = [NSString stringWithUTF8String:kStyleNames[i]];
+        NSAttributedString *nameStr = [[NSAttributedString alloc]
+            initWithString:name
+                attributes:@{NSForegroundColorAttributeName: [NSColor labelColor]}];
+        [attrStr appendAttributedString:nameStr];
+        [item setAttributedTitle:attrStr];
+    }
 }
 
 - (void)actionSamlFormat:(id)sender {
@@ -2104,18 +3004,28 @@ static bool gotoPatternHighlight(bool forward, const std::string &pattern) {
                 }
             }
 
-            // The archive the user picked is their own file, and it may be the only
-            // copy. This used to unlink it outright, with nothing in the open panel
-            // warning that it would be destroyed; the Trash keeps that recoverable.
-            if ([fm fileExistsAtPath:archivePath]) {
-                NSString *trashErr = nil, *landed = nil;
-                if (ccTrashItemAtPath(archivePath, &landed, &trashErr)) {
-                    [self appendDebugLine:[NSString stringWithFormat:@"[extract] Source moved to Trash: %@%@",
-                                          [archivePath lastPathComponent],
-                                          landed.length ? [NSString stringWithFormat:@" (recover from %@)", landed] : @""]];
+            NSString *srcName = [archivePath lastPathComponent];
+            if (![fm fileExistsAtPath:archivePath]) {
+                // already gone
+            } else if (gExtractSourceAction == 2) {
+                [self appendDebugLine:[NSString stringWithFormat:@"[extract] Source kept: %@", srcName]];
+            } else if (gExtractSourceAction == 0) {
+                NSError *trashErr = nil;
+                if ([fm trashItemAtURL:[NSURL fileURLWithPath:archivePath]
+                      resultingItemURL:nil error:&trashErr]) {
+                    [self appendDebugLine:[NSString stringWithFormat:@"[extract] Source moved to Trash: %@", srcName]];
                 } else {
-                    [self appendDebugLine:[NSString stringWithFormat:@"[extract] Kept source %@ (could not move to Trash: %@)",
-                                          [archivePath lastPathComponent], trashErr ?: @"unknown"]];
+                    [self appendDebugLine:[NSString stringWithFormat:
+                        @"[extract] Warning: could not move %@ to Trash, original kept (%@)",
+                        srcName, trashErr.localizedDescription ?: @"unknown"]];
+                }
+            } else {
+                NSError *removeErr = nil;
+                if ([fm removeItemAtPath:archivePath error:&removeErr]) {
+                    [self appendDebugLine:[NSString stringWithFormat:@"[extract] Source deleted: %@", srcName]];
+                } else {
+                    [self appendDebugLine:[NSString stringWithFormat:@"[extract] Warning: could not remove source %@ (%@)",
+                                          srcName, removeErr.localizedDescription ?: @"unknown"]];
                 }
             }
 
@@ -2263,23 +3173,11 @@ static bool gotoPatternHighlight(bool forward, const std::string &pattern) {
     }
 
     auto dtmfConfigNameFromCode = [](int code) -> const char * {
-        switch (code) {
-            case 0: return "Disabled";
-            case 1: return "BestEffort";
-            case 2: return "Required";
-            default: return "Unknown";
-        }
+        return ccDtmfConfigMeaning(code).UTF8String;
     };
 
     auto methodNameFromCode = [](int code) -> const char * {
-        switch (code) {
-            case 0: return "None";
-            case 1: return "InBand";
-            case 2: return "SIP INFO";
-            case 3: return "OOB + RFC2833";
-            case 4: return "KPML";
-            default: return "Unknown";
-        }
+        return ccDtmfMethodMeaning(code).UTF8String;
     };
 
     auto yesNo = [](int v) -> const char * {
@@ -2329,7 +3227,7 @@ static bool gotoPatternHighlight(bool forward, const std::string &pattern) {
             if (pBegin == pEnd) {
                 [self appendParserField:@"dtmf"
                                     key:@"payload"
-                                  value:[NSString stringWithFormat:@"(none parsed from: %s)", payloadSpec.c_str()]];
+                                  value:[NSString stringWithFormat:@"(none parsed from: %@)", ccTrimPayloadSpec(payloadSpec)]];
             } else {
                 int idx = 0;
                 for (auto pit = pBegin; pit != pEnd; ++pit) {
@@ -2448,37 +3346,23 @@ static bool gotoPatternHighlight(bool forward, const std::string &pattern) {
             auto end = std::sregex_iterator();
             if (begin != end) {
                 emitted = true;
-                [self appendParserSeparator:@"dtmf"];
-                [self appendParserSection:@"dtmf" title:@"DTMF"];
-                int idx = 0;
                 for (auto it = begin; it != end; ++it) {
-                    idx++;
                     std::smatch m = *it;
-                                        int enabled = std::stoi(m.str(2));
-                                        int method = std::stoi(m.str(3));
-                                        int flag1 = std::stoi(m.str(5));
-                                        int flag2 = std::stoi(m.str(6));
-                    NSString *partyKey = (idx == 1)
-                        ? @"party"
-                        : [NSString stringWithFormat:@"party[%d]", idx];
-                    [self appendParserField:@"dtmf"
-                                        key:partyKey
-                                      value:[NSString stringWithUTF8String:m.str(1).c_str()]];
-                    [self appendParserField:@"dtmf"
-                                                                                key:(idx == 1 ? @"dtmf config" : [NSString stringWithFormat:@"dtmf cfg[%d]", idx])
-                                                                            value:[NSString stringWithFormat:@"%@ (%d)", ccDtmfConfigMeaning(enabled), enabled]];
-                                        [self appendParserField:@"dtmf"
-                                                                                key:(idx == 1 ? @"dtmf method" : [NSString stringWithFormat:@"dtmf method[%d]", idx])
-                                                                            value:[NSString stringWithFormat:@"%@ (%d)", ccDtmfMethodMeaning(method), method]];
-                    [self appendParserField:@"dtmf"
-                                        key:(idx == 1 ? @"payload spec" : [NSString stringWithFormat:@"payload[%d]", idx])
-                                      value:[NSString stringWithUTF8String:m.str(4).c_str()]];
-                                        [self appendParserField:@"dtmf"
-                                                                                key:(idx == 1 ? @"wantDTMFreception" : [NSString stringWithFormat:@"wantRx[%d]", idx])
-                                                                            value:ccYesNoString(flag1)];
-                                        [self appendParserField:@"dtmf"
-                                                                                key:(idx == 1 ? @"provideOOB" : [NSString stringWithFormat:@"provideOOB[%d]", idx])
-                                                                            value:ccYesNoString(flag2)];
+                    int enabled = std::stoi(m.str(2));
+                    int method = std::stoi(m.str(3));
+                    int flag1 = std::stoi(m.str(5));
+                    int flag2 = std::stoi(m.str(6));
+                    [self appendParserSeparator:@"dtmf"];
+                    [self appendParserSection:@"dtmf"
+                                        title:[NSString stringWithUTF8String:m.str(1).c_str()]];
+                    [self appendParserField:@"dtmf" key:@"dtmf config"
+                                      value:[NSString stringWithFormat:@"%@ (%d)", ccDtmfConfigMeaning(enabled), enabled]];
+                    [self appendParserField:@"dtmf" key:@"dtmf method"
+                                      value:[NSString stringWithFormat:@"%@ (%d)", ccDtmfMethodMeaning(method), method]];
+                    [self appendParserField:@"dtmf" key:@"payload spec"
+                                      value:ccTrimPayloadSpec(m.str(4))];
+                    [self appendParserField:@"dtmf" key:@"wantDTMFreception" value:ccYesNoString(flag1)];
+                    [self appendParserField:@"dtmf" key:@"provideOOB" value:ccYesNoString(flag2)];
                 }
             } else {
                 [self appendDebugLine:@"[dtmf] DTMF markers detected (use Parse for full breakdown)."];
@@ -2539,7 +3423,7 @@ static bool gotoPatternHighlight(bool forward, const std::string &pattern) {
     gLastParsedLineStart = -1;
     gLastParsedLineText.clear();
     if (_debugTextView)
-        _debugTextView.string = @"[debug] Cleared\n";
+        _debugTextView.string = gShowDiagnostics ? @"[debug] Cleared\n" : @"";
 }
 
 - (void)actionNext:(id)sender {
@@ -2562,6 +3446,166 @@ static bool gotoPatternHighlight(bool forward, const std::string &pattern) {
         return;
     }
     gotoHighlight(false);
+}
+
+// Presets
+
+- (void)finishPresetLoad:(int)added label:(NSString *)label {
+    applyAllHighlights();
+    [self reloadTable];
+    [self appendDebugLine:[NSString stringWithFormat:@"[debug] Preset \"%@\" loaded (%d new keyword(s)).",
+                           label, added]];
+}
+
+- (void)loadBuiltinPresetIndex:(NSInteger)idx replace:(BOOL)replace {
+    const auto &all = ccBuiltinPresets();
+    if (idx < 0 || idx >= (NSInteger)all.size()) return;
+    int added = ccMergeEntries(ccEntriesFromBuiltin(all[(size_t)idx]), replace);
+    [self finishPresetLoad:added label:[NSString stringWithUTF8String:all[(size_t)idx].name]];
+}
+
+- (void)loadUserPresetNamed:(NSString *)name replace:(BOOL)replace {
+    NSString *path = ccPresetPath(name);
+    if (!path) return;
+    bool ok = false;
+    std::vector<HighlightEntry> entries = ccEntriesFromFile(path, &ok);
+    if (!ok) {
+        [self appendDebugLine:[NSString stringWithFormat:@"[debug] Preset \"%@\" is empty or unreadable.", name]];
+        return;
+    }
+    int added = ccMergeEntries(entries, replace);
+    [self finishPresetLoad:added label:name];
+}
+
+- (void)saveCurrentAsPresetNamed:(NSString *)rawName {
+    NSString *name = ccSanitizePresetName(rawName);
+    NSString *dir = ccPresetsDir();
+    if (!name || !dir) {
+        [self appendDebugLine:@"[debug] Preset not saved: invalid name."];
+        return;
+    }
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir
+                              withIntermediateDirectories:YES attributes:nil error:nil];
+    exportToPath(ccPresetPath(name).UTF8String);
+    [self appendDebugLine:[NSString stringWithFormat:@"[debug] Preset \"%@\" saved (%lu keyword(s)).",
+                           name, (unsigned long)gHighlights.size()]];
+}
+
+- (void)presetMenuAddBuiltin:(NSMenuItem *)item {
+    [self loadBuiltinPresetIndex:item.tag replace:NO];
+}
+
+- (void)presetMenuReplaceBuiltin:(NSMenuItem *)item {
+    [self loadBuiltinPresetIndex:item.tag replace:YES];
+}
+
+- (void)presetMenuAddUser:(NSMenuItem *)item {
+    [self loadUserPresetNamed:item.representedObject replace:NO];
+}
+
+- (void)presetMenuReplaceUser:(NSMenuItem *)item {
+    [self loadUserPresetNamed:item.representedObject replace:YES];
+}
+
+- (void)presetMenuDeleteUser:(NSMenuItem *)item {
+    NSString *name = item.representedObject;
+    NSString *path = ccPresetPath(name);
+    if (!path) return;
+    NSAlert *a = [[NSAlert alloc] init];
+    a.messageText = [NSString stringWithFormat:@"Delete preset \"%@\"?", name];
+    a.informativeText = @"The preset file is removed. Your current keyword list is not changed.";
+    [a addButtonWithTitle:@"Delete"];
+    [a addButtonWithTitle:@"Cancel"];
+    if ([a runModal] != NSAlertFirstButtonReturn) return;
+    [[NSFileManager defaultManager] removeItemAtPath:path error:nil];
+    [self appendDebugLine:[NSString stringWithFormat:@"[debug] Preset \"%@\" deleted.", name]];
+}
+
+- (void)presetMenuSaveCurrent:(id)sender {
+    (void)sender;
+    NSAlert *a = [[NSAlert alloc] init];
+    a.messageText = @"Save current keywords as preset";
+    a.informativeText = @"Enter a name. Saving over an existing name replaces it.";
+    NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 260, 24)];
+    a.accessoryView = field;
+    [a addButtonWithTitle:@"Save"];
+    [a addButtonWithTitle:@"Cancel"];
+    [a.window setInitialFirstResponder:field];
+    if ([a runModal] != NSAlertFirstButtonReturn) return;
+    [self saveCurrentAsPresetNamed:field.stringValue];
+}
+
+- (NSMenu *)buildPresetsMenu {
+    NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Presets"];
+    menu.autoenablesItems = NO;
+
+    // Each entry gets a submenu: Add to current / Replace current.
+    NSMenuItem *hdr = [[NSMenuItem alloc] initWithTitle:@"Built-in sets" action:nil keyEquivalent:@""];
+    hdr.enabled = NO;
+    [menu addItem:hdr];
+    const auto &builtin = ccBuiltinPresets();
+    for (size_t i = 0; i < builtin.size(); i++) {
+        NSMenuItem *top = [[NSMenuItem alloc] initWithTitle:[NSString stringWithUTF8String:builtin[i].name]
+                                                     action:nil keyEquivalent:@""];
+        NSMenu *sub = [[NSMenu alloc] init];
+        NSMenuItem *add = [[NSMenuItem alloc] initWithTitle:@"Add to current list"
+                                                     action:@selector(presetMenuAddBuiltin:) keyEquivalent:@""];
+        add.target = self; add.tag = (NSInteger)i;
+        NSMenuItem *rep = [[NSMenuItem alloc] initWithTitle:@"Replace current list"
+                                                     action:@selector(presetMenuReplaceBuiltin:) keyEquivalent:@""];
+        rep.target = self; rep.tag = (NSInteger)i;
+        [sub addItem:add];
+        [sub addItem:rep];
+        top.submenu = sub;
+        [menu addItem:top];
+    }
+
+    [menu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *hdr2 = [[NSMenuItem alloc] initWithTitle:@"My sets" action:nil keyEquivalent:@""];
+    hdr2.enabled = NO;
+    [menu addItem:hdr2];
+
+    NSArray<NSString *> *names = ccUserPresetNames();
+    if (names.count == 0) {
+        NSMenuItem *none = [[NSMenuItem alloc] initWithTitle:@"(none saved yet)" action:nil keyEquivalent:@""];
+        none.enabled = NO;
+        [menu addItem:none];
+    }
+    for (NSString *name in names) {
+        NSMenuItem *top = [[NSMenuItem alloc] initWithTitle:name action:nil keyEquivalent:@""];
+        NSMenu *sub = [[NSMenu alloc] init];
+        NSMenuItem *add = [[NSMenuItem alloc] initWithTitle:@"Add to current list"
+                                                     action:@selector(presetMenuAddUser:) keyEquivalent:@""];
+        add.target = self; add.representedObject = name;
+        NSMenuItem *rep = [[NSMenuItem alloc] initWithTitle:@"Replace current list"
+                                                     action:@selector(presetMenuReplaceUser:) keyEquivalent:@""];
+        rep.target = self; rep.representedObject = name;
+        NSMenuItem *del = [[NSMenuItem alloc] initWithTitle:@"Delete preset..."
+                                                     action:@selector(presetMenuDeleteUser:) keyEquivalent:@""];
+        del.target = self; del.representedObject = name;
+        [sub addItem:add];
+        [sub addItem:rep];
+        [sub addItem:[NSMenuItem separatorItem]];
+        [sub addItem:del];
+        top.submenu = sub;
+        [menu addItem:top];
+    }
+
+    [menu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *save = [[NSMenuItem alloc] initWithTitle:@"Save current keywords as preset..."
+                                                  action:@selector(presetMenuSaveCurrent:) keyEquivalent:@""];
+    save.target = self;
+    save.enabled = !gHighlights.empty();
+    [menu addItem:save];
+    return menu;
+}
+
+- (void)actionShowPresets:(id)sender {
+    NSView *anchor = [sender isKindOfClass:[NSView class]] ? (NSView *)sender : _btnPresets;
+    NSMenu *menu = [self buildPresetsMenu];
+    [menu popUpMenuPositioningItem:nil
+                        atLocation:NSMakePoint(0, NSHeight(anchor.bounds) + 2)
+                            inView:anchor];
 }
 
 - (void)actionOpen:(id)sender {
@@ -2590,6 +3634,11 @@ static bool gotoPatternHighlight(bool forward, const std::string &pattern) {
 static CCPanelController *gPanel = nil;
 static void *gDockPanelHandle = nullptr;
 static bool  gDockPanelVisible = false;
+
+static CCPanelController *ccEnsurePanel() {
+    if (!gPanel) gPanel = [[CCPanelController alloc] init];
+    return gPanel;
+}
 
 static void showPanel() {
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -2653,13 +3702,971 @@ static void deferredApply(int retriesLeft, int ticket) {
             if (retriesLeft > 0) deferredApply(retriesLeft - 1, ticket);
             return;
         }
+        if (ccActivateScopeForCurrentBuffer() && gPanel) [gPanel refreshScopeUI];
         applyAllHighlights();
     });
 }
 
-static void requestDeferredApply(int retriesLeft = 8) {
+static void requestDeferredApply(int retriesLeft) {
     int ticket = gApplyTicket.fetch_add(1) + 1;
     deferredApply(retriesLeft, ticket);
+}
+
+// ── Hover call-tips (Q.850 / DTMF meaning) ───────────────────────────────────
+static NSString *ccHoverTipForLine(const std::string &line, size_t off) {
+    static const std::regex q850Re(R"(Reason\s*:\s*Q\.850\s*;\s*cause\s*=\s*(\d+))",
+                                   std::regex_constants::icase);
+    static const std::regex dtmfRe(R"((party[12]DTMF)\(\s*(\d+)\s+(\d+)\s+\(([^)]*)\)\s+(\d+)\s+(\d+)\s*\))",
+                                   std::regex_constants::icase);
+    try {
+        for (auto it = std::sregex_iterator(line.begin(), line.end(), q850Re);
+             it != std::sregex_iterator(); ++it) {
+            size_t s = (size_t)it->position(), e = s + (size_t)it->length();
+            if (off < s || off >= e) continue;
+            int cause = std::stoi(it->str(1));
+            return [NSString stringWithFormat:@"Q.850 cause %d\n%@", cause, ccQ850CauseMeaning(cause)];
+        }
+        for (auto it = std::sregex_iterator(line.begin(), line.end(), dtmfRe);
+             it != std::sregex_iterator(); ++it) {
+            size_t s = (size_t)it->position(), e = s + (size_t)it->length();
+            if (off < s || off >= e) continue;
+            int cfg = std::stoi(it->str(2));
+            int method = std::stoi(it->str(3));
+            return [NSString stringWithFormat:@"%s\nDTMF config: %@ (%d)\nDTMF method: %@ (%d)\nwantDTMFreception: %@  provideOOB: %@",
+                    it->str(1).c_str(),
+                    ccDtmfConfigMeaning(cfg), cfg,
+                    ccDtmfMethodMeaning(method), method,
+                    ccYesNoString(std::stoi(it->str(5))), ccYesNoString(std::stoi(it->str(6)))];
+        }
+    } catch (...) {}
+    return nil;
+}
+
+static void ccHandleDwellStart(NppHandle h, intptr_t pos) {
+    if (!gCallTipsEnabled || !h || pos < 0) return;
+    intptr_t line = sci(h, SCI_LINEFROMPOSITION, (uintptr_t)pos);
+    intptr_t ls = sci(h, SCI_POSITIONFROMLINE, (uintptr_t)line);
+    intptr_t le = sci(h, SCI_GETLINEENDPOSITION, (uintptr_t)line);
+    if (le <= ls || le - ls > 8192 || pos < ls || pos > le) return;
+    std::string text = getTextRange(h, ls, le);
+    NSString *tip = ccHoverTipForLine(text, (size_t)(pos - ls));
+    if (!tip) return;
+    sci(h, SCI_CALLTIPSHOW, (uintptr_t)pos, (intptr_t)tip.UTF8String);
+}
+
+// ── Cisco log detection (suggests the CiscoCollab language) ──────────────────
+static std::set<uintptr_t> gLangHintedBuffers;
+
+static bool ccLooksLikeCiscoLog(NppHandle h) {
+    intptr_t len = sci(h, SCI_GETLENGTH);
+    if (len <= 0) return false;
+    std::string head = getTextRange(h, 0, std::min<intptr_t>(len, 64 * 1024));
+    static const char *kMarkers[] = {"SdlSig-", "CcT302", "SIP/2.0", "csf.", "party1DTMF",
+                                     "CtiDeviceOpenDeviceReq", "StationT302", "<saml"};
+    int hits = 0;
+    for (const char *m : kMarkers)
+        if (head.find(m) != std::string::npos) hits++;
+    return hits >= 2;
+}
+
+static void ccMaybeHintCiscoLanguage(NppHandle h, uintptr_t bufferId);
+
+// ── Right-click menu integration ─────────────────────────────────────────────
+static CCPanelController *ccEnsurePanel();
+static NSString *const kShMenuMarker = @"SmartHighlightMenuItem";
+
+static NSMenu *ccDecorateContextMenu(NSMenu *menu);
+static const void *kShMenuProxyKey = &kShMenuProxyKey;
+
+// Forwards everything to the host's menu delegate, then re-adds our item
+// after the host has rebuilt the menu on open.
+@interface SHMenuDelegateProxy : NSObject <NSMenuDelegate>
+@property (weak) id<NSMenuDelegate> original;
+@end
+
+@implementation SHMenuDelegateProxy
+- (BOOL)respondsToSelector:(SEL)sel {
+    return [super respondsToSelector:sel] || [self.original respondsToSelector:sel];
+}
+- (id)forwardingTargetForSelector:(SEL)sel {
+    return [self.original respondsToSelector:sel] ? self.original : nil;
+}
+- (void)menuNeedsUpdate:(NSMenu *)menu {
+    if ([self.original respondsToSelector:@selector(menuNeedsUpdate:)])
+        [self.original menuNeedsUpdate:menu];
+    ccDecorateContextMenu(menu);
+}
+- (void)menuWillOpen:(NSMenu *)menu {
+    if ([self.original respondsToSelector:@selector(menuWillOpen:)])
+        [self.original menuWillOpen:menu];
+    ccDecorateContextMenu(menu);
+}
+@end
+
+static bool gLoggedMenuInfo = false;
+
+static NSMenu *ccDecorateContextMenu(NSMenu *menu) {
+    if (!menu) menu = [[NSMenu alloc] initWithTitle:@""];
+    if (![menu.delegate isKindOfClass:[SHMenuDelegateProxy class]]) {
+        if (!gLoggedMenuInfo) {
+            gLoggedMenuInfo = true;
+            [ccEnsurePanel() appendDebugLine:[NSString stringWithFormat:
+                @"[debug] Host menu delegate: %@, %ld item(s).",
+                menu.delegate ? NSStringFromClass([(NSObject *)menu.delegate class]) : @"none",
+                (long)menu.numberOfItems]];
+        }
+        SHMenuDelegateProxy *proxy = [[SHMenuDelegateProxy alloc] init];
+        proxy.original = menu.delegate;
+        objc_setAssociatedObject(menu, kShMenuProxyKey, proxy, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        menu.delegate = proxy;
+    }
+    for (NSInteger i = menu.numberOfItems - 1; i >= 0; i--) {
+        NSMenuItem *it = [menu itemAtIndex:i];
+        if ([it.representedObject isEqual:kShMenuMarker]) [menu removeItemAtIndex:i];
+    }
+    CCPanelController *p = ccEnsurePanel();
+
+    NSMenu *sub = [[NSMenu alloc] initWithTitle:@"SmartHighlight"];
+    static const int kQuickStyles[5] = {0, 1, 2, 6, 8};   // Blue, Green, Orange, Violet, Red
+    for (int q = 0; q < 5; q++) {
+        int si = kQuickStyles[q];
+        NSString *title = [NSString stringWithFormat:@"Highlight in %s", kStyleNames[si]];
+        NSMenuItem *mi = [[NSMenuItem alloc] initWithTitle:title
+                                                    action:@selector(quickHighlight:)
+                                             keyEquivalent:@""];
+        mi.target = p;
+        mi.tag = si;
+        NSImage *sw = [NSImage imageWithSize:NSMakeSize(12, 12) flipped:NO
+                                drawingHandler:^BOOL(NSRect r) {
+            [styleNSColor(si) setFill];
+            [[NSBezierPath bezierPathWithRoundedRect:NSInsetRect(r, 1, 1) xRadius:2 yRadius:2] fill];
+            return YES;
+        }];
+        mi.image = sw;
+        [sub addItem:mi];
+    }
+    [sub addItem:[NSMenuItem separatorItem]];
+    struct { NSString *title; SEL sel; } rows[] = {
+        {@"Parse Line (Q.850 / DTMF / Cert)",  @selector(actionDebugParse:)},
+        {@"Format Selection as XML / SAML",    @selector(actionSamlFormat:)},
+        {@"Extract Archive...",                @selector(actionExtractNested:)},
+    };
+    for (const auto &r : rows) {
+        NSMenuItem *mi = [[NSMenuItem alloc] initWithTitle:r.title action:r.sel keyEquivalent:@""];
+        mi.target = p;
+        [sub addItem:mi];
+    }
+
+    if (menu.numberOfItems > 0) {
+        NSMenuItem *sep = [NSMenuItem separatorItem];
+        sep.representedObject = kShMenuMarker;
+        [menu addItem:sep];
+    }
+    NSMenuItem *top = [[NSMenuItem alloc] initWithTitle:@"SmartHighlight" action:nil keyEquivalent:@""];
+    top.submenu = sub;
+    top.representedObject = kShMenuMarker;
+    [menu addItem:top];
+    return menu;
+}
+
+typedef NSMenu *(*ShMenuIMP)(id, SEL, NSEvent *);
+static NSMutableSet<NSString *> *gHookedMenuClasses = nil;
+static id gContextMonitor = nil;
+
+static void ccHookMenuForEvent(Class cls) {
+    if (!gHookedMenuClasses) gHookedMenuClasses = [NSMutableSet set];
+    NSString *key = NSStringFromClass(cls);
+    if ([gHookedMenuClasses containsObject:key]) return;
+    SEL sel = @selector(menuForEvent:);
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m) return;
+    ShMenuIMP orig = (ShMenuIMP)method_getImplementation(m);
+    IMP repl = imp_implementationWithBlock(^NSMenu *(id self_, NSEvent *ev) {
+        return ccDecorateContextMenu(orig(self_, sel, ev));
+    });
+    class_replaceMethod(cls, sel, repl, method_getTypeEncoding(m));
+    [gHookedMenuClasses addObject:key];
+}
+
+static bool ccMenuLooksLikeEditorMenu(NSMenu *m) {
+    for (NSMenuItem *it in m.itemArray) {
+        if ([it.title isEqualToString:@"Plugin Commands"] ||
+            [it.title hasPrefix:@"Style All Occurrences"])
+            return true;
+    }
+    return false;
+}
+
+static NSMutableSet<NSString *> *gProbedMenuClasses = nil;
+static NSMutableSet<NSString *> *gLoggedChains = nil;
+
+// The editor view's class is unknown at build time, so on a right-click find the
+// view in the hit chain whose menuForEvent: returns the host's editor menu
+// (it contains "Plugin Commands") and hook that class.
+static void ccInstallContextMenuMonitor() {
+    if (gContextMonitor) return;
+    gContextMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:
+                       (NSEventMaskRightMouseDown | NSEventMaskLeftMouseDown)
+        handler:^NSEvent *(NSEvent *e) {
+            if (e.type == NSEventTypeLeftMouseDown &&
+                !(e.modifierFlags & NSEventModifierFlagControl)) return e;
+            NSView *cv = e.window.contentView;
+            if (!cv) return e;
+            NSView *hit = [cv hitTest:[cv.superview convertPoint:e.locationInWindow fromView:nil]];
+            if (!gProbedMenuClasses) gProbedMenuClasses = [NSMutableSet set];
+            NSMutableArray<NSString *> *chain = [NSMutableArray array];
+            for (NSView *v = hit; v; v = v.superview) {
+                NSString *n = NSStringFromClass([v class]);
+                [chain addObject:n];
+                if ([gProbedMenuClasses containsObject:n]) continue;
+                [gProbedMenuClasses addObject:n];
+                NSMenu *probe = nil;
+                @try { probe = [v menuForEvent:e]; } @catch (...) {}
+                if (probe && ccMenuLooksLikeEditorMenu(probe)) {
+                    ccHookMenuForEvent([v class]);
+                    [ccEnsurePanel() appendDebugLine:
+                        [NSString stringWithFormat:@"[debug] Right-click menu hooked on %@.", n]];
+                }
+            }
+            if (!gLoggedChains) gLoggedChains = [NSMutableSet set];
+            NSString *joined = [chain componentsJoinedByString:@" < "];
+            if (![gHookedMenuClasses count] && ![gLoggedChains containsObject:joined]) {
+                [gLoggedChains addObject:joined];
+                [ccEnsurePanel() appendDebugLine:
+                    [NSString stringWithFormat:@"[debug] Right-click: no editor menu found. Views: %@", joined]];
+            }
+            return e;
+        }];
+}
+
+static void ccMaybeHintCiscoLanguage(NppHandle h, uintptr_t bufferId) {
+    if (!gAutoLanguageHint || !gPanel || !h || bufferId == 0) return;
+    if (gLangHintedBuffers.count(bufferId)) return;
+    if (!ccLooksLikeCiscoLog(h)) return;
+    gLangHintedBuffers.insert(bufferId);
+
+    NSString *dir = ccNextpadUserDefineLangDir();
+    bool installed = dir && [[NSFileManager defaultManager]
+        fileExistsAtPath:[dir stringByAppendingPathComponent:@"CiscoCollab.xml"]];
+    NSString *msg = installed
+        ? @"[debug] This looks like a Cisco log. Use Language > CiscoCollab for syntax coloring."
+        : @"[debug] This looks like a Cisco log. Run Plugins > SmartHighlight > Install/Update Cisco Language (UDL), then Language > CiscoCollab.";
+    // Only a log hint: the host's set-language message is not part of the documented macOS header.
+    [ccEnsurePanel() appendDebugLine:msg];
+}
+
+// ── Phone control (prototype) ────────────────────────────────────────────────
+// Talks to a Cisco IP phone's /CGI/Screenshot and /CGI/Execute endpoints.
+// The phone validates requests through the CUCM authentication URL, so the
+// credentials are those of a CUCM user that has the phone under Controlled Devices.
+static NSString *const kPhoneKeychainService = @"SmartHighlight Phone Control";
+
+struct CCPhoneKey { const char *label; const char *key; };
+// Same grid and key names as the browser extension (Unlock/Reset are omitted: the extension
+// itself does not implement them). "Buzz" is a Play: command, handled in keyPressed:.
+static const CCPhoneKey kPhoneCmdGrid[4][5] = {
+    {{"Messages","Messages"}, {"NavUp","NavUp"},         {"Directories","Directories"}, {"VolUp","VolUp"}, {"Buzz","Buzz"}},
+    {{"NavLeft","NavLeft"},   {"NavSelect","NavSelect"}, {"NavRight","NavRight"},       {"VolDwn","VolDwn"}, {nullptr,nullptr}},
+    {{"NavBack","NavBack"},   {"NavDwn","NavDwn"},       {"Applications","Applications"}, {"Settings","Settings"}, {nullptr,nullptr}},
+    {{"Speaker","Speaker"},   {"Headset","Headset"},     {"Mute","Mute"},               {nullptr,nullptr}, {nullptr,nullptr}}};
+static const CCPhoneKey kPhoneDialKeys[] = {
+    {"1","KeyPad1"}, {"2","KeyPad2"}, {"3","KeyPad3"},
+    {"4","KeyPad4"}, {"5","KeyPad5"}, {"6","KeyPad6"},
+    {"7","KeyPad7"}, {"8","KeyPad8"}, {"9","KeyPad9"},
+    {"*","KeyPadStar"}, {"0","KeyPad0"}, {"#","KeyPadPound"}};
+
+// Phone screen click areas, as fractions of the screen (origin top-left): softkeys along the
+// bottom, line keys on the left half, session keys on the right half. Same idea as the browser
+// extension, which hard-codes it for a 533x320 screen.
+static NSString *ccPhoneKeyForScreenPoint(CGFloat fx, CGFloat fy) {
+    if (fy >= 285.0 / 320.0) {
+        int i = (int)(fx * 4.0);
+        if (i < 0) i = 0;
+        if (i > 3) i = 3;
+        return [NSString stringWithFormat:@"Soft%d", i + 1];
+    }
+    if (fy >= 45.0 / 320.0 && fy < 275.0 / 320.0) {
+        int row = (int)((fy * 320.0 - 45.0) / 46.0);
+        if (row < 0) row = 0;
+        if (row > 4) row = 4;
+        return [NSString stringWithFormat:@"%@%d", fx < 0.5 ? @"Line" : @"Session", row + 1];
+    }
+    return nil;
+}
+
+@interface CCFlatButton : NSButton
+@end
+
+@implementation CCFlatButton
+- (instancetype)initWithTitle:(NSString *)title target:(id)target action:(SEL)action {
+    self = [super initWithFrame:NSZeroRect];
+    if (self) {
+        self.title = title;
+        self.target = target;
+        self.action = action;
+        self.bordered = NO;
+        self.wantsLayer = YES;
+        self.layer.borderWidth = 1;
+        self.font = [NSFont systemFontOfSize:13 weight:NSFontWeightBold];
+        [self applyAppearance:NO];
+    }
+    return self;
+}
+
+- (void)applyAppearance:(BOOL)hover {
+    NSColor *fill = hover ? [NSColor colorWithCalibratedRed:0.40 green:0.80 blue:0.67 alpha:1.0]
+                          : [NSColor colorWithCalibratedWhite:0.94 alpha:1.0];
+    self.layer.backgroundColor = fill.CGColor;
+    self.layer.borderColor = [NSColor colorWithCalibratedWhite:0.78 alpha:1.0].CGColor;
+    NSMutableParagraphStyle *ps = [[NSMutableParagraphStyle alloc] init];
+    ps.alignment = NSTextAlignmentCenter;
+    self.attributedTitle = [[NSAttributedString alloc] initWithString:self.title attributes:@{
+        NSForegroundColorAttributeName: [NSColor colorWithCalibratedWhite:0.35 alpha:1.0],
+        NSFontAttributeName: self.font ?: [NSFont boldSystemFontOfSize:13],
+        NSParagraphStyleAttributeName: ps}];
+}
+
+- (void)updateTrackingAreas {
+    [super updateTrackingAreas];
+    for (NSTrackingArea *a in self.trackingAreas) [self removeTrackingArea:a];
+    [self addTrackingArea:[[NSTrackingArea alloc] initWithRect:self.bounds
+        options:NSTrackingMouseEnteredAndExited | NSTrackingActiveInActiveApp owner:self userInfo:nil]];
+}
+- (void)mouseEntered:(NSEvent *)e { (void)e; [self applyAppearance:YES]; }
+- (void)mouseExited:(NSEvent *)e  { (void)e; [self applyAppearance:NO]; }
+@end
+
+// Top-left origin container, so absolute layout matches the browser page.
+@interface CCFlippedView : NSView
+@end
+@implementation CCFlippedView
+- (BOOL)isFlipped { return YES; }
+@end
+
+// Phone screen: shows the screenshot and reports clicks as fractions of the image.
+@interface CCPhoneScreenView : NSImageView
+@property (copy) void (^onClickFraction)(CGFloat fx, CGFloat fy);
+@end
+@implementation CCPhoneScreenView
+- (BOOL)isFlipped { return YES; }
+- (void)mouseDown:(NSEvent *)event {
+    NSPoint p = [self convertPoint:event.locationInWindow fromView:nil];
+    NSSize b = self.bounds.size;
+    if (b.width <= 0 || b.height <= 0 || !self.onClickFraction) return;
+    self.onClickFraction(p.x / b.width, p.y / b.height);
+}
+@end
+
+static NSString *ccPhoneConfigPath() {
+    if (g_configPath.empty()) return nil;
+    NSString *base = [[NSString stringWithUTF8String:g_configPath.c_str()] stringByDeletingLastPathComponent];
+    return [base stringByAppendingPathComponent:@"SmartHighlight_phone.json"];
+}
+
+static NSString *ccPhoneKeychainAccount(NSString *user, NSString *host) {
+    return [NSString stringWithFormat:@"%@@%@", user, host];
+}
+
+static NSString *ccPhoneKeychainGet(NSString *account) {
+    NSDictionary *q = @{(__bridge id)kSecClass:       (__bridge id)kSecClassGenericPassword,
+                        (__bridge id)kSecAttrService: kPhoneKeychainService,
+                        (__bridge id)kSecAttrAccount: account,
+                        (__bridge id)kSecReturnData:  @YES,
+                        (__bridge id)kSecMatchLimit:  (__bridge id)kSecMatchLimitOne};
+    CFTypeRef out = NULL;
+    if (SecItemCopyMatching((__bridge CFDictionaryRef)q, &out) != errSecSuccess || !out) return nil;
+    NSData *d = CFBridgingRelease(out);
+    return [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+}
+
+// Empty password removes the item.
+static void ccPhoneKeychainSet(NSString *account, NSString *password) {
+    NSDictionary *base = @{(__bridge id)kSecClass:       (__bridge id)kSecClassGenericPassword,
+                           (__bridge id)kSecAttrService: kPhoneKeychainService,
+                           (__bridge id)kSecAttrAccount: account};
+    SecItemDelete((__bridge CFDictionaryRef)base);
+    if (password.length == 0) return;
+    NSMutableDictionary *add = [base mutableCopy];
+    add[(__bridge id)kSecValueData] = [password dataUsingEncoding:NSUTF8StringEncoding];
+    SecItemAdd((__bridge CFDictionaryRef)add, NULL);
+}
+
+// Returns a readable message when the phone replied with <CiscoIPPhoneError Number="n" />, else nil.
+// Codes follow Cisco's IP Phone Services docs as remembered: 1 = parse error, 2 = framing,
+// 3 = internal, 4 = authentication error. Verify against Cisco's documentation.
+static NSString *ccPhoneErrorFromBody(NSData *data) {
+    if (data.length == 0 || data.length > 512) return nil;
+    NSString *s = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (![s containsString:@"CiscoIPPhoneError"]) return nil;
+    NSRegularExpression *re = [NSRegularExpression regularExpressionWithPattern:@"Number=\"(\\d+)\"" options:0 error:nil];
+    NSTextCheckingResult *m = [re firstMatchInString:s options:0 range:NSMakeRange(0, s.length)];
+    int n = m ? [[s substringWithRange:[m rangeAtIndex:1]] intValue] : -1;
+    switch (n) {
+        case 4:  return @"Phone error 4 (authentication): the phone did not accept this user for this device. Check that the user has this exact phone under Controlled Devices, that the phone has re-read its configuration (reset it after changing Controlled Devices), and that its Authentication URL reaches CUCM.";
+        case 1:  return @"Phone error 1: the phone could not parse the request.";
+        case 2:  return @"Phone error 2: request framing error.";
+        case 3:  return @"Phone error 3: internal phone error.";
+        default: return [NSString stringWithFormat:@"Phone returned an error (%@).", s];
+    }
+}
+
+// The phone answers each Execute item with <ResponseItem URL=".." Data=".." Status="n" />.
+// Returns a short description, plus whether the item was refused (Status other than 0 or missing).
+static NSString *ccPhoneResponseSummary(NSData *data, BOOL *refused) {
+    if (refused) *refused = NO;
+    if (data.length == 0 || data.length > 4096) return nil;
+    NSString *s = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (![s containsString:@"<ResponseItem"]) return nil;
+    NSRegularExpression *re = [NSRegularExpression
+        regularExpressionWithPattern:@"<ResponseItem\\s+URL=\"([^\"]*)\"\\s+Data=\"([^\"]*)\"\\s+Status=\"(\\d+)\""
+                             options:0 error:nil];
+    NSTextCheckingResult *m = [re firstMatchInString:s options:0 range:NSMakeRange(0, s.length)];
+    if (!m) return nil;
+    NSString *url = [s substringWithRange:[m rangeAtIndex:1]];
+    NSString *dat = [s substringWithRange:[m rangeAtIndex:2]];
+    int st = [[s substringWithRange:[m rangeAtIndex:3]] intValue];
+    if (refused) *refused = (st != 0);
+    return [NSString stringWithFormat:@"%@ -> %@ (status %d)", url, dat.length ? dat : @"ok", st];
+}
+
+static NSString *ccPhoneXmlEscape(NSString *s) {
+    NSString *r = [s stringByReplacingOccurrencesOfString:@"&" withString:@"&amp;"];
+    r = [r stringByReplacingOccurrencesOfString:@"<" withString:@"&lt;"];
+    r = [r stringByReplacingOccurrencesOfString:@">" withString:@"&gt;"];
+    return [r stringByReplacingOccurrencesOfString:@"\"" withString:@"&quot;"];
+}
+
+// Key names are alphanumeric only (Soft1, KeyPad5, NavSelect, ...).
+static bool ccPhoneIsValidKeyName(NSString *k) {
+    if (k.length == 0 || k.length > 24) return false;
+    return [k rangeOfCharacterFromSet:[[NSCharacterSet alphanumericCharacterSet] invertedSet]].location == NSNotFound;
+}
+
+// Digits, letters and the usual dial-pattern symbols; '+' is sent URL-encoded.
+static NSString *ccPhoneCleanDialString(NSString *s) {
+    NSMutableCharacterSet *ok = [[NSCharacterSet alphanumericCharacterSet] mutableCopy];
+    [ok addCharactersInString:@"*#+!.,-"];
+    NSMutableString *out = [NSMutableString string];
+    for (NSUInteger i = 0; i < s.length; i++) {
+        unichar c = [s characterAtIndex:i];
+        if ([ok characterIsMember:c]) [out appendFormat:@"%C", c];
+    }
+    return [out stringByReplacingOccurrencesOfString:@"+" withString:@"%2B"];
+}
+
+@interface CCPhoneController : NSObject <NSWindowDelegate, NSURLSessionDelegate>
+@property (strong) NSPanel *panel;
+@property (strong) NSTextField *ipField, *userField, *dialField, *macroField, *textField, *mcastField, *statusLabel, *cmdLabel;
+@property (strong) NSSecureTextField *passField;
+@property (strong) NSButton *httpsCheck, *rememberCheck, *connectButton;
+@property (strong) NSImageView *screenView;
+@property (strong) NSTimer *timer;
+@property (strong) NSURLSession *session, *cmdSession;
+@property (copy) NSString *host, *user, *pass, *baseURL, *authHeader;
+@property (assign) BOOL useHTTPS, connected, screenInFlight, screenPending;
+@property (assign) NSInteger macroGeneration, refreshToken;
+- (void)toggle;
+@end
+
+@implementation CCPhoneController
+
+- (instancetype)init {
+    self = [super init];
+    if (self) [self buildPanel];
+    return self;
+}
+
+- (CCFlatButton *)flatButton:(NSString *)title key:(NSString *)key frame:(NSRect)f {
+    CCFlatButton *b = [[CCFlatButton alloc] initWithTitle:title target:self action:@selector(keyPressed:)];
+    b.identifier = key;
+    b.frame = f;
+    return b;
+}
+
+- (CCFlatButton *)flatAction:(NSString *)title action:(SEL)sel frame:(NSRect)f {
+    CCFlatButton *b = [[CCFlatButton alloc] initWithTitle:title target:self action:sel];
+    b.frame = f;
+    return b;
+}
+
+- (NSTextField *)flatField:(NSTextField *)field placeholder:(NSString *)ph frame:(NSRect)f {
+    field.placeholderString = ph;
+    field.font = [NSFont systemFontOfSize:13 weight:NSFontWeightBold];
+    field.textColor = [NSColor colorWithCalibratedWhite:0.35 alpha:1.0];
+    field.bezeled = NO;
+    field.drawsBackground = YES;
+    field.backgroundColor = [NSColor whiteColor];
+    field.wantsLayer = YES;
+    field.layer.borderWidth = 1;
+    field.layer.borderColor = [NSColor colorWithCalibratedWhite:0.78 alpha:1.0].CGColor;
+    field.frame = f;
+    return field;
+}
+
+- (void)screenClicked:(CGFloat)fx y:(CGFloat)fy {
+    NSString *key = ccPhoneKeyForScreenPoint(fx, fy);
+    if (key) [self sendKey:key];
+}
+
+// Layout constants follow the browser extension: screen 534x322 on the left, a 3x4 keypad
+// (72x72) to its right, then a grid of 142x42 command buttons and input rows below.
+- (void)buildPanel {
+    const CGFloat W = 820, pad = 12;
+    _panel = [[NSPanel alloc] initWithContentRect:NSMakeRect(160, 160, W, 840)
+                                        styleMask:NSWindowStyleMaskUtilityWindow | NSWindowStyleMaskTitled |
+                                                  NSWindowStyleMaskClosable
+                                          backing:NSBackingStoreBuffered defer:NO];
+    _panel.title = @"Phone Control (prototype)";
+    _panel.delegate = self;
+    _panel.hidesOnDeactivate = NO;
+    _panel.floatingPanel = YES;
+    _panel.releasedWhenClosed = NO;
+    [_panel setFrameAutosaveName:@"SmartHighlightPhonePanel3"];
+
+    CCFlippedView *cv = [[CCFlippedView alloc] initWithFrame:NSMakeRect(0, 0, W, 840)];
+    _panel.contentView = cv;
+    CGFloat y = pad;
+
+    // Connection (native controls)
+    _ipField = [NSTextField textFieldWithString:@""];
+    _ipField.placeholderString = @"Phone IP or hostname";
+    _ipField.frame = NSMakeRect(pad, y, 330, 24);
+    _httpsCheck = [NSButton checkboxWithTitle:@"HTTPS" target:nil action:nil];
+    _httpsCheck.frame = NSMakeRect(pad + 340, y, 70, 24);
+    _userField = [NSTextField textFieldWithString:@""];
+    _userField.placeholderString = @"CUCM user";
+    _userField.frame = NSMakeRect(pad + 420, y, 180, 24);
+    _passField = [[NSSecureTextField alloc] initWithFrame:NSMakeRect(pad + 610, y, 186, 24)];
+    _passField.placeholderString = @"Password";
+    [cv addSubview:_ipField]; [cv addSubview:_httpsCheck]; [cv addSubview:_userField]; [cv addSubview:_passField];
+    y += 32;
+    _rememberCheck = [NSButton checkboxWithTitle:@"Remember in Keychain" target:nil action:nil];
+    _rememberCheck.frame = NSMakeRect(pad, y, 220, 24);
+    _connectButton = [NSButton buttonWithTitle:@"Connect" target:self action:@selector(connectPressed:)];
+    _connectButton.bezelStyle = NSBezelStyleRounded;
+    _connectButton.frame = NSMakeRect(pad + 700, y - 2, 96, 28);
+    NSButton *refresh = [NSButton buttonWithTitle:@"Refresh screen" target:self action:@selector(refreshPressed:)];
+    refresh.bezelStyle = NSBezelStyleRounded;
+    refresh.frame = NSMakeRect(pad + 580, y - 2, 112, 28);
+    [cv addSubview:_rememberCheck]; [cv addSubview:_connectButton]; [cv addSubview:refresh];
+    y += 36;
+
+    // Screen (click areas map to softkeys, lines and sessions) and keypad
+    CCPhoneScreenView *screen = [[CCPhoneScreenView alloc] initWithFrame:NSMakeRect(pad, y, 534, 322)];
+    screen.imageScaling = NSImageScaleAxesIndependently;
+    screen.wantsLayer = YES;
+    screen.layer.borderWidth = 1;
+    screen.layer.borderColor = [NSColor colorWithCalibratedWhite:0.78 alpha:1.0].CGColor;
+    __weak CCPhoneController *weakSelf = self;
+    screen.onClickFraction = ^(CGFloat fx, CGFloat fy) { [weakSelf screenClicked:fx y:fy]; };
+    _screenView = screen;
+    [cv addSubview:screen];
+
+    const CGFloat kx = pad + 534 + 12, kw = 74, kh = 74, kg = 8;
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 3; c++) {
+            const CCPhoneKey &k = kPhoneDialKeys[r * 3 + c];
+            [cv addSubview:[self flatButton:[NSString stringWithUTF8String:k.label]
+                                        key:[NSString stringWithUTF8String:k.key]
+                                      frame:NSMakeRect(kx + c * (kw + kg), y + r * (kh + kg), kw, kh)]];
+        }
+    y += 322 + 12;
+
+    // Status lines
+    _statusLabel = [NSTextField labelWithString:@"Not connected."];
+    _statusLabel.font = [NSFont systemFontOfSize:11];
+    _statusLabel.textColor = [NSColor secondaryLabelColor];
+    _statusLabel.lineBreakMode = NSLineBreakByWordWrapping;
+    _statusLabel.maximumNumberOfLines = 3;
+    _statusLabel.frame = NSMakeRect(pad, y, W - 2 * pad, 42);
+    [cv addSubview:_statusLabel];
+    y += 44;
+    _cmdLabel = [NSTextField labelWithString:@"Last command: -"];
+    _cmdLabel.font = [NSFont systemFontOfSize:11];
+    _cmdLabel.textColor = [NSColor secondaryLabelColor];
+    _cmdLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    _cmdLabel.frame = NSMakeRect(pad, y, W - 2 * pad, 16);
+    [cv addSubview:_cmdLabel];
+    y += 26;
+
+    // Command grid (5 columns, 142x42, 10px gaps)
+    const CGFloat bw = 142, bh = 42, bg = 10;
+    for (int r = 0; r < 4; r++)
+        for (int c = 0; c < 5; c++) {
+            const CCPhoneKey &k = kPhoneCmdGrid[r][c];
+            if (!k.label) continue;
+            [cv addSubview:[self flatButton:[NSString stringWithUTF8String:k.label]
+                                        key:[NSString stringWithUTF8String:k.key]
+                                      frame:NSMakeRect(pad + c * (bw + bg), y + r * (bh + bg), bw, bh)]];
+        }
+    y += 4 * (bh + bg) + 14;
+
+    // Input rows: button (142) + field (294), as in the browser
+    _dialField = [NSTextField textFieldWithString:@""];
+    _macroField = [NSTextField textFieldWithString:@""];
+    _mcastField = [NSTextField textFieldWithString:@""];
+    _textField = [NSTextField textFieldWithString:@""];
+    const CGFloat fx = pad + bw + bg, fw = 294;
+    [cv addSubview:[self flatAction:@"Make Call" action:@selector(dialPressed:) frame:NSMakeRect(pad, y, bw, bh)]];
+    [cv addSubview:[self flatField:_dialField placeholder:@"Number or dial pattern" frame:NSMakeRect(fx, y, fw, bh)]];
+    y += bh + 16;
+    [cv addSubview:[self flatAction:@"Run Macro" action:@selector(macroPressed:) frame:NSMakeRect(pad, y, bw, bh)]];
+    [cv addSubview:[self flatField:_macroField placeholder:@"Settings, Pause, KeyPad5" frame:NSMakeRect(fx, y, fw, bh)]];
+    y += bh + 16;
+    [cv addSubview:[self flatAction:@"Join Audio" action:@selector(mcastPressed:) frame:NSMakeRect(pad, y, bw, bh)]];
+    [cv addSubview:[self flatField:_mcastField placeholder:@"e.g. 239.1.1.13:20480" frame:NSMakeRect(fx, y, fw, bh)]];
+    [cv addSubview:[self flatAction:@"Stop Audio" action:@selector(mcastStopPressed:)
+                              frame:NSMakeRect(fx + fw + bg, y, bw, bh)]];
+    y += bh + 16;
+    [cv addSubview:[self flatAction:@"Display Text" action:@selector(textPressed:) frame:NSMakeRect(pad, y, bw, bh)]];
+    [cv addSubview:[self flatField:_textField placeholder:@"Message on the phone screen" frame:NSMakeRect(fx, y, fw, bh)]];
+    y += bh + pad;
+
+    [_panel setContentSize:NSMakeSize(W, y)];
+    [self loadConfig];
+}
+
+- (void)loadConfig {
+    NSData *d = ccPhoneConfigPath() ? [NSData dataWithContentsOfFile:ccPhoneConfigPath()] : nil;
+    NSDictionary *c = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+    if (![c isKindOfClass:[NSDictionary class]]) return;
+    _ipField.stringValue   = c[@"host"] ?: @"";
+    _userField.stringValue = c[@"user"] ?: @"";
+    _httpsCheck.state = [c[@"https"] boolValue] ? NSControlStateValueOn : NSControlStateValueOff;
+    BOOL remember = [c[@"remember"] boolValue];
+    _rememberCheck.state = remember ? NSControlStateValueOn : NSControlStateValueOff;
+    if (remember && _ipField.stringValue.length && _userField.stringValue.length) {
+        NSString *pw = ccPhoneKeychainGet(ccPhoneKeychainAccount(_userField.stringValue, _ipField.stringValue));
+        if (pw) _passField.stringValue = pw;
+    }
+}
+
+- (void)saveConfig {
+    NSDictionary *c = @{@"host": _host ?: @"", @"user": _user ?: @"",
+                        @"https": @(_useHTTPS),
+                        @"remember": @(_rememberCheck.state == NSControlStateValueOn)};
+    NSData *d = [NSJSONSerialization dataWithJSONObject:c options:NSJSONWritingPrettyPrinted error:nil];
+    if (d && ccPhoneConfigPath()) [d writeToFile:ccPhoneConfigPath() atomically:YES];
+}
+
+- (void)toggle {
+    if (_panel.visible) [_panel orderOut:nil];
+    else [_panel makeKeyAndOrderFront:nil];
+}
+
+- (void)windowWillClose:(NSNotification *)n {
+    (void)n;
+    [self disconnect];
+}
+
+// ── Networking ───────────────────────────────────────────────────────────────
+
+- (void)setStatus:(NSString *)s {
+    dispatch_async(dispatch_get_main_queue(), ^{ self.statusLabel.stringValue = s ?: @""; });
+}
+
+- (void)disconnect {
+    [_timer invalidate];
+    _timer = nil;
+    _connected = NO;
+    _screenInFlight = NO;
+    _screenPending = NO;
+    _macroGeneration++;
+    [_session invalidateAndCancel];
+    _session = nil;
+    [_cmdSession invalidateAndCancel];
+    _cmdSession = nil;
+    _connectButton.title = @"Connect";
+    [self setStatus:@"Not connected."];
+}
+
+- (void)connectPressed:(id)sender {
+    (void)sender;
+    if (_connected) { [self disconnect]; return; }
+
+    NSString *host = [_ipField.stringValue stringByTrimmingCharactersInSet:
+                      [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (host.length == 0 || [host rangeOfCharacterFromSet:
+        [NSCharacterSet characterSetWithCharactersInString:@"/?# @\\"]].location != NSNotFound) {
+        [self setStatus:@"Enter a phone IP or hostname (no path or credentials)."];
+        return;
+    }
+    _host = host;
+    _user = _userField.stringValue;
+    _pass = _passField.stringValue;
+    _useHTTPS = (_httpsCheck.state == NSControlStateValueOn);
+    _baseURL = [NSString stringWithFormat:@"%@://%@", _useHTTPS ? @"https" : @"http", host];
+    // Sent preemptively: the phone validates these credentials against the CUCM authentication URL.
+    NSData *cred = [[NSString stringWithFormat:@"%@:%@", _user, _pass ?: @""] dataUsingEncoding:NSUTF8StringEncoding];
+    _authHeader = [@"Basic " stringByAppendingString:[cred base64EncodedStringWithOptions:0]];
+
+    // Phones commonly use self-signed certificates, so HTTPS trust is relaxed for this host only.
+    NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    // The phone checks the login against the CUCM authentication URL, which can be slow.
+    cfg.timeoutIntervalForRequest = 40;
+    cfg.timeoutIntervalForResource = 60;
+    cfg.HTTPMaximumConnectionsPerHost = 1;
+    _session = [NSURLSession sessionWithConfiguration:cfg delegate:self delegateQueue:nil];
+    // Commands use their own connection so a slow screenshot download never delays a key press.
+    NSURLSessionConfiguration *ccfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    ccfg.timeoutIntervalForRequest = 20;
+    _cmdSession = [NSURLSession sessionWithConfiguration:ccfg delegate:self delegateQueue:nil];
+
+    ccPhoneKeychainSet(ccPhoneKeychainAccount(_user, _host),
+                       _rememberCheck.state == NSControlStateValueOn ? _pass : @"");
+    [self saveConfig];
+
+    _connected = YES;
+    _connectButton.title = @"Disconnect";
+    [self setStatus:[NSString stringWithFormat:@"Connecting to %@ ...", host]];
+    [self refreshScreen];
+    _timer = [NSTimer scheduledTimerWithTimeInterval:6 target:self
+                                            selector:@selector(refreshScreen) userInfo:nil repeats:YES];
+}
+
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
+didReceiveChallenge:(NSURLAuthenticationChallenge *)ch
+ completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))done {
+    (void)session; (void)task;
+    [self handleChallenge:ch completion:done];
+}
+
+- (void)URLSession:(NSURLSession *)session didReceiveChallenge:(NSURLAuthenticationChallenge *)ch
+ completionHandler:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))done {
+    (void)session;
+    [self handleChallenge:ch completion:done];
+}
+
+- (NSString *)authFailureText:(NSInteger)code resp:(NSURLResponse *)resp data:(NSData *)data {
+    NSString *hdr = [resp isKindOfClass:[NSHTTPURLResponse class]]
+        ? [(NSHTTPURLResponse *)resp allHeaderFields][@"WWW-Authenticate"] : nil;
+    NSString *body = data.length
+        ? [[NSString alloc] initWithData:[data subdataWithRange:NSMakeRange(0, MIN(data.length, (NSUInteger)160))]
+                                encoding:NSUTF8StringEncoding] : nil;
+    body = [[body stringByReplacingOccurrencesOfString:@"\n" withString:@" "]
+            stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSMutableString *s = [NSMutableString stringWithFormat:
+        @"HTTP %ld: phone refused the login (check user, password, Controlled Devices, and that this IP is that phone).",
+        (long)code];
+    if (hdr.length)  [s appendFormat:@" WWW-Authenticate: %@.", hdr];
+    if (body.length) [s appendFormat:@" Reply: %@", body];
+    return s;
+}
+
+- (void)handleChallenge:(NSURLAuthenticationChallenge *)ch
+             completion:(void (^)(NSURLSessionAuthChallengeDisposition, NSURLCredential *))done {
+    NSURLProtectionSpace *ps = ch.protectionSpace;
+    if ([ps.authenticationMethod isEqualToString:NSURLAuthenticationMethodServerTrust] &&
+        [ps.host isEqualToString:_host] && ps.serverTrust) {
+        done(NSURLSessionAuthChallengeUseCredential, [NSURLCredential credentialForTrust:ps.serverTrust]);
+    } else if (([ps.authenticationMethod isEqualToString:NSURLAuthenticationMethodHTTPBasic] ||
+                [ps.authenticationMethod isEqualToString:NSURLAuthenticationMethodDefault]) &&
+               [ps.host isEqualToString:_host] && _user.length && ch.previousFailureCount == 0) {
+        done(NSURLSessionAuthChallengeUseCredential,
+             [NSURLCredential credentialWithUser:_user password:_pass ?: @""
+                                     persistence:NSURLCredentialPersistenceNone]);
+    } else {
+        done(NSURLSessionAuthChallengePerformDefaultHandling, nil);
+    }
+}
+
+- (void)refreshPressed:(id)sender { (void)sender; if (_connected) [self refreshScreen]; }
+
+- (void)refreshScreen {
+    if (!_connected || !_session) return;
+    if (_screenInFlight) { _screenPending = YES; return; }
+    _screenInFlight = YES;
+    NSDate *started = [NSDate date];
+    NSString *u = [NSString stringWithFormat:@"%@/CGI/Screenshot?id=%lld", _baseURL,
+                   (long long)([[NSDate date] timeIntervalSince1970] * 1000)];
+    NSURL *url = [NSURL URLWithString:u];
+    if (!url) { _screenInFlight = NO; return; }
+    NSMutableURLRequest *sreq = [NSMutableURLRequest requestWithURL:url];
+    if (_authHeader) [sreq setValue:_authHeader forHTTPHeaderField:@"Authorization"];
+    NSURLSessionDataTask *t = [_session dataTaskWithRequest:sreq
+        completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        self.screenInFlight = NO;
+        if (self.screenPending) {
+            self.screenPending = NO;
+            dispatch_async(dispatch_get_main_queue(), ^{ [self refreshScreen]; });
+        }
+        NSTimeInterval secs = -[started timeIntervalSinceNow];
+        NSInteger code = [resp isKindOfClass:[NSHTTPURLResponse class]] ? [(NSHTTPURLResponse *)resp statusCode] : 0;
+        if (err) {
+            [self setStatus:[NSString stringWithFormat:@"Screenshot failed after %.0fs: %@", secs, err.localizedDescription]];
+            return;
+        }
+        if (code == 401 || code == 403) {
+            [self setStatus:[self authFailureText:code resp:resp data:data]];
+            return;
+        }
+        NSImage *img = (code == 200 && data.length) ? [[NSImage alloc] initWithData:data] : nil;
+        if (!img) {
+            NSString *perr = ccPhoneErrorFromBody(data);
+            if (perr) { [self setStatus:perr]; return; }
+            NSString *body = data.length
+                ? [[NSString alloc] initWithData:[data subdataWithRange:NSMakeRange(0, MIN(data.length, (NSUInteger)200))]
+                                        encoding:NSUTF8StringEncoding] : nil;
+            [self setStatus:[NSString stringWithFormat:@"Phone replied HTTP %ld in %.0fs without an image: %@",
+                             (long)code, secs, body.length ? body : @"(empty)"]];
+            return;
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.screenView.image = img;
+            NSDateFormatter *f = [[NSDateFormatter alloc] init];
+            f.dateFormat = @"HH:mm:ss";
+            self.statusLabel.stringValue = [NSString stringWithFormat:@"Connected to %@ - updated %@",
+                                            self.host, [f stringFromDate:[NSDate date]]];
+        });
+    }];
+    [t resume];
+}
+
+- (void)setCmdStatus:(NSString *)s {
+    dispatch_async(dispatch_get_main_queue(), ^{ self.cmdLabel.stringValue = s ?: @""; });
+}
+
+// `label` names the command in the "Last command" line, e.g. "Key:NavUp".
+- (void)postExecute:(NSString *)xml label:(NSString *)label {
+    if (!_connected || !_cmdSession) { [self setStatus:@"Connect to a phone first."]; return; }
+    NSURL *url = [NSURL URLWithString:[_baseURL stringByAppendingString:@"/CGI/Execute"]];
+    if (!url) return;
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+    req.HTTPMethod = @"POST";
+    // The phone expects the XML payload form-encoded.
+    NSMutableCharacterSet *allowed = [[NSCharacterSet alphanumericCharacterSet] mutableCopy];
+    [allowed addCharactersInString:@"-._~"];
+    NSString *enc = [xml stringByAddingPercentEncodingWithAllowedCharacters:allowed];
+    req.HTTPBody = [[@"XML=" stringByAppendingString:enc] dataUsingEncoding:NSUTF8StringEncoding];
+    [req setValue:@"application/x-www-form-urlencoded" forHTTPHeaderField:@"Content-Type"];
+    if (_authHeader) [req setValue:_authHeader forHTTPHeaderField:@"Authorization"];
+    [self setCmdStatus:[NSString stringWithFormat:@"Last command: %@ ... sending", label]];
+    NSDate *started = [NSDate date];
+    NSURLSessionDataTask *t = [_cmdSession dataTaskWithRequest:req
+        completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        NSInteger code = [resp isKindOfClass:[NSHTTPURLResponse class]] ? [(NSHTTPURLResponse *)resp statusCode] : 0;
+        NSString *perr = ccPhoneErrorFromBody(data);
+        NSString *body = data.length
+            ? [[NSString alloc] initWithData:[data subdataWithRange:NSMakeRange(0, MIN(data.length, (NSUInteger)120))]
+                                    encoding:NSUTF8StringEncoding] : @"";
+        body = [body stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSString *res;
+        BOOL refused = NO;
+        NSString *resp2 = ccPhoneResponseSummary(data, &refused);
+        if (err) res = [NSString stringWithFormat:@"failed: %@", err.localizedDescription];
+        else if (code == 401 || code == 403) res = [NSString stringWithFormat:@"HTTP %ld, login refused", (long)code];
+        else if (perr) res = [NSString stringWithFormat:@"phone error: %@", body];
+        else if (code >= 400) res = [NSString stringWithFormat:@"rejected, HTTP %ld %@", (long)code, body];
+        else if (resp2) res = refused ? [NSString stringWithFormat:@"REFUSED by the phone: %@", resp2]
+                                      : [NSString stringWithFormat:@"accepted: %@", resp2];
+        else res = [NSString stringWithFormat:@"HTTP %ld%@", (long)code, body.length ? [@", reply: " stringByAppendingString:body] : @", empty reply (accepted)"];
+        [self setCmdStatus:[NSString stringWithFormat:@"Last command: %@ - %@ (%.1fs)", label, res, -[started timeIntervalSinceNow]]];
+        if (perr && code < 400) [self setStatus:perr];
+        else if (code == 401 || code == 403) [self setStatus:[self authFailureText:code resp:resp data:data]];
+        // Refresh after the phone has had time to redraw; later commands supersede earlier refreshes.
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSInteger token = ++self.refreshToken;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 900 * NSEC_PER_MSEC),
+                           dispatch_get_main_queue(), ^{
+                if (token == self.refreshToken) [self refreshScreen];
+            });
+        });
+    }];
+    [t resume];
+}
+
+- (void)postExecute:(NSString *)xml { [self postExecute:xml label:@"command"]; }
+
+- (void)sendKey:(NSString *)key {
+    if (!ccPhoneIsValidKeyName(key)) { [self setStatus:[NSString stringWithFormat:@"Invalid key name: %@", key]]; return; }
+    [self postExecute:[NSString stringWithFormat:
+        @"<CiscoIPPhoneExecute><ExecuteItem URL=\"Key:%@\" /></CiscoIPPhoneExecute>", key]
+                label:[@"Key:" stringByAppendingString:key]];
+}
+
+- (void)keyPressed:(NSButton *)b {
+    if ([b.identifier isEqualToString:@"Buzz"]) {
+        [self postExecute:@"<CiscoIPPhoneExecute><ExecuteItem URL=\"Play:CallBack.raw\" /></CiscoIPPhoneExecute>"
+                    label:@"Play:CallBack.raw"];
+        return;
+    }
+    [self sendKey:b.identifier];
+}
+
+- (void)dialPressed:(id)sender {
+    (void)sender;
+    NSString *n = ccPhoneCleanDialString(_dialField.stringValue);
+    if (n.length == 0) { [self setStatus:@"Enter a number to dial."]; return; }
+    [self postExecute:[NSString stringWithFormat:
+        @"<CiscoIPPhoneExecute><ExecuteItem URL=\"Dial:%@\" /></CiscoIPPhoneExecute>", n]
+                label:[@"Dial:" stringByAppendingString:n]];
+}
+
+- (void)mcastPressed:(id)sender {
+    (void)sender;
+    NSString *a = [_mcastField.stringValue stringByTrimmingCharactersInSet:
+                   [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    // Multicast address, optionally with :port (digits, dots and a colon only).
+    NSCharacterSet *bad = [[NSCharacterSet characterSetWithCharactersInString:@"0123456789.:"] invertedSet];
+    if (a.length == 0 || [a rangeOfCharacterFromSet:bad].location != NSNotFound) {
+        [self setStatus:@"Enter a multicast address like 239.1.1.13:20480."];
+        return;
+    }
+    [self postExecute:[NSString stringWithFormat:
+        @"<CiscoIPPhoneExecute><ExecuteItem URL=\"RTPMRx:%@:100\" /></CiscoIPPhoneExecute>", a]
+                label:[@"RTPMRx:" stringByAppendingString:a]];
+}
+
+- (void)mcastStopPressed:(id)sender {
+    (void)sender;
+    [self postExecute:@"<CiscoIPPhoneExecute><ExecuteItem URL=\"RTPMRx:Stop\" /></CiscoIPPhoneExecute>"
+                label:@"RTPMRx:Stop"];
+}
+
+- (void)textPressed:(id)sender {
+    (void)sender;
+    NSString *m = _textField.stringValue;
+    if (m.length == 0) return;
+    [self postExecute:[NSString stringWithFormat:
+        @"<CiscoIPPhoneText><Title>Informational Message</Title><Prompt></Prompt><Text>%@</Text></CiscoIPPhoneText>",
+        ccPhoneXmlEscape(m)]
+                label:@"Show text"];
+}
+
+- (void)macroPressed:(id)sender {
+    (void)sender;
+    NSMutableArray<NSString *> *steps = [NSMutableArray array];
+    for (NSString *s in [_macroField.stringValue componentsSeparatedByString:@","]) {
+        NSString *t = [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (t.length) [steps addObject:t];
+    }
+    if (steps.count == 0) return;
+    if (steps.count > 60) { [self setStatus:@"Macro too long (max 60 steps)."]; return; }
+    for (NSString *s in steps) {
+        if (![s isEqualToString:@"Pause"] && !ccPhoneIsValidKeyName(s)) {
+            [self setStatus:[NSString stringWithFormat:@"Invalid macro step: %@", s]];
+            return;
+        }
+    }
+    NSInteger gen = ++_macroGeneration;
+    [self runMacro:steps index:0 generation:gen];
+}
+
+- (void)runMacro:(NSArray<NSString *> *)steps index:(NSUInteger)i generation:(NSInteger)gen {
+    if (gen != _macroGeneration || !_connected || i >= steps.count) return;
+    if (![steps[i] isEqualToString:@"Pause"]) [self sendKey:steps[i]];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        [self runMacro:steps index:i + 1 generation:gen];
+    });
+}
+@end
+
+static CCPhoneController *gPhone = nil;
+static void cmd_phoneControl() {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (!gPhone) gPhone = [[CCPhoneController alloc] init];
+        [gPhone toggle];
+    });
 }
 
 // Plugin-menu commands
@@ -2712,8 +4719,12 @@ static void cmd_toggleCiscoColoring() {
     ccClearNativeLanguageFromCurrentDocument();
 }
 
+static void cmd_extractArchive() {
+    dispatch_async(dispatch_get_main_queue(), ^{ [ccEnsurePanel() actionExtractNested:nil]; });
+}
+
 // Plugin exports
-static const int NB_FUNC = 3;
+static const int NB_FUNC = 5;
 static FuncItem  g_funcItem[NB_FUNC];
 static ShortcutKey g_sk[2];
 static int gFuncIdx = 0;
@@ -2727,6 +4738,75 @@ static void addItem(const char *name, PFUNCPLUGINCMD fn,
     g_funcItem[gFuncIdx]._init2Check = false;
     g_funcItem[gFuncIdx]._pShKey     = sk;
     gFuncIdx++;
+}
+
+// ── Toolbar buttons ──────────────────────────────────────────────────────────
+// Icons are drawn from SF Symbols into the plugin folder on first run (name.png and
+// name_dark.png). Existing files are never overwritten, so you can replace them.
+static NSString *ccPluginDir() {
+    Dl_info info;
+    if (dladdr((const void *)&ccPluginDir, &info) && info.dli_fname)
+        return [[NSString stringWithUTF8String:info.dli_fname] stringByDeletingLastPathComponent];
+    return nil;
+}
+
+static void ccWriteToolbarIcon(NSString *path, NSString *symbol, bool dark) {
+    if ([[NSFileManager defaultManager] fileExistsAtPath:path]) return;
+    if (@available(macOS 11.0, *)) {
+        NSImage *sym = [NSImage imageWithSystemSymbolName:symbol accessibilityDescription:nil];
+        if (!sym) return;
+        const NSInteger px = 64;
+        NSBitmapImageRep *rep = [[NSBitmapImageRep alloc]
+            initWithBitmapDataPlanes:NULL pixelsWide:px pixelsHigh:px bitsPerSample:8 samplesPerPixel:4
+                            hasAlpha:YES isPlanar:NO colorSpaceName:NSCalibratedRGBColorSpace
+                         bytesPerRow:0 bitsPerPixel:0];
+        rep.size = NSMakeSize(px, px);   // 1 point = 1 pixel, so drawing coordinates match the bitmap
+        NSGraphicsContext *ctx = [NSGraphicsContext graphicsContextWithBitmapImageRep:rep];
+        [NSGraphicsContext saveGraphicsState];
+        [NSGraphicsContext setCurrentContext:ctx];
+        [[NSColor clearColor] set];
+        NSRectFill(NSMakeRect(0, 0, px, px));
+        // Fit the symbol into a 48x48 box, keeping its aspect ratio.
+        NSSize s = sym.size;
+        CGFloat k = MIN(48.0 / MAX(s.width, 1), 48.0 / MAX(s.height, 1));
+        NSRect r = NSMakeRect((px - s.width * k) / 2, (px - s.height * k) / 2, s.width * k, s.height * k);
+        [sym drawInRect:r fromRect:NSZeroRect operation:NSCompositingOperationSourceOver fraction:1.0];
+        [(dark ? [NSColor colorWithCalibratedWhite:0.92 alpha:1.0]
+               : [NSColor colorWithCalibratedWhite:0.22 alpha:1.0]) set];
+        NSRectFillUsingOperation(NSMakeRect(0, 0, px, px), NSCompositingOperationSourceIn);
+        [NSGraphicsContext restoreGraphicsState];
+        NSData *png = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+        if (png) [png writeToFile:path atomically:YES];
+    }
+}
+
+static bool gToolbarRegistered = false;
+
+// Registers one toolbar button per menu command: message 2125, wParam = cmdID, lParam = "name.png".
+static void ccRegisterToolbarIcons() {
+    if (gToolbarRegistered) return;
+    NSString *dir = ccPluginDir();
+    if (!dir) return;
+    // The host fills in each FuncItem's _cmdID after reading the menu array; wait until it has.
+    bool haveIds = false;
+    for (int i = 0; i < NB_FUNC; i++) if (g_funcItem[i]._cmdID != 0) haveIds = true;
+    if (!haveIds) return;
+
+    struct Btn { int index; const char *file; const char *dark; NSString *symbol; };
+    const Btn buttons[] = {
+        {0, "shl_panel.png",   "shl_panel_dark.png",   @"sidebar.right"},
+        {1, "shl_phone.png",   "shl_phone_dark.png",   @"phone"},
+        {2, "shl_extract.png", "shl_extract_dark.png", @"archivebox"},
+    };
+    for (const Btn &b : buttons) {
+        int cmdID = g_funcItem[b.index]._cmdID;
+        if (cmdID == 0) continue;
+        ccWriteToolbarIcon([dir stringByAppendingPathComponent:@(b.file)], b.symbol, false);
+        ccWriteToolbarIcon([dir stringByAppendingPathComponent:@(b.dark)], b.symbol, true);
+        g_nppData._sendMessage(g_nppData._nppHandle, NPPM_ADDTOOLBARICON_FORDARKMODE,
+                               (uintptr_t)cmdID, (intptr_t)b.file);
+    }
+    gToolbarRegistered = true;
 }
 
 extern "C" NPP_EXPORT void setInfo(NppData data) {
@@ -2757,12 +4837,40 @@ extern "C" NPP_EXPORT void setInfo(NppData data) {
                               error:nil];
     }
     g_configPath = configDir + "/SmartHighlight_highlights.json";
+    gGlobalPath = g_configPath;
+
+    // One-time migration: builds before 1.0.9 asked the host for the config folder with a wrong
+    // message ID, fell back to ~/.notepad++/plugins/Config and saved there. Copy those files into
+    // the real folder, never overwriting anything that already exists.
+    @autoreleasepool {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *legacy = [NSHomeDirectory() stringByAppendingPathComponent:@".notepad++/plugins/Config"];
+        NSString *dest = [NSString stringWithUTF8String:configDir.c_str()];
+        if (![legacy isEqualToString:dest] && [fm fileExistsAtPath:legacy]) {
+            for (NSString *name in @[@"SmartHighlight_highlights.json", @"SmartHighlight_scopes.json",
+                                     @"SmartHighlight_settings.json", @"SmartHighlight_palette.json",
+                                     @"SmartHighlight_phone.json"]) {
+                NSString *from = [legacy stringByAppendingPathComponent:name];
+                NSString *to = [dest stringByAppendingPathComponent:name];
+                if ([fm fileExistsAtPath:from] && ![fm fileExistsAtPath:to])
+                    [fm copyItemAtPath:from toPath:to error:nil];
+            }
+            NSString *fromP = [legacy stringByAppendingPathComponent:@"SmartHighlight_presets"];
+            NSString *toP = [dest stringByAppendingPathComponent:@"SmartHighlight_presets"];
+            if ([fm fileExistsAtPath:fromP] && ![fm fileExistsAtPath:toP])
+                [fm copyItemAtPath:fromP toPath:toP error:nil];
+        }
+    }
 
     loadHighlights();
+    loadSettings();
 
     gFuncIdx = 0;
+    // Cmd+Ctrl shortcuts; check for clashes with host/user bindings.
     g_sk[0] = {true, false, false, true, (unsigned char)'H'};
     addItem("Toggle SmartHighlight Panel",  cmd_showPanel, &g_sk[0]);
+    addItem("Phone Control (prototype)...", cmd_phoneControl, nullptr);
+    addItem("Extract Archive...",           cmd_extractArchive, nullptr);
     g_sk[1] = {true, false, false, true, (unsigned char)'C'};
     addItem("Clear Cisco Overlay", cmd_toggleCiscoColoring, &g_sk[1]);
     addItem("Install/Update Cisco Language (UDL)", cmd_installCiscoUdlLanguage, nullptr);
@@ -2780,7 +4888,12 @@ extern "C" NPP_EXPORT FuncItem *getFuncsArray(int *nbF) {
 
 extern "C" NPP_EXPORT void beNotified(SCNotification *notif) {
     switch (notif->nmhdr.code) {
+        case NPPN_TBMODIFICATION:
+            ccRegisterToolbarIcons();
+            break;
         case NPPN_READY:
+            ccRegisterToolbarIcons();   // no-op if already registered on TBMODIFICATION
+            loadPalette();   // Load user-customized colors before setting up indicators
             setupIndicators(g_nppData._scintillaMainHandle);
             setupIndicators(g_nppData._scintillaSecondHandle);
             // Clear any leftover Cisco indicators from previous sessions
@@ -2789,6 +4902,9 @@ extern "C" NPP_EXPORT void beNotified(SCNotification *notif) {
                 clearIndicator(g_nppData._scintillaSecondHandle, CC_IND_BASE + i);
             }
             requestDeferredApply(12);
+            sci(g_nppData._scintillaMainHandle,   SCI_SETMOUSEDWELLTIME, 450);
+            sci(g_nppData._scintillaSecondHandle, SCI_SETMOUSEDWELLTIME, 450);
+            dispatch_async(dispatch_get_main_queue(), ^{ ccInstallContextMenuMonitor(); });
             // NOTE: Do NOT call showPanel() here - it can cause startup crashes.
             // Panel is shown only via manual menu trigger (cmd_showPanel).
             break;
@@ -2802,8 +4918,26 @@ extern "C" NPP_EXPORT void beNotified(SCNotification *notif) {
             gLastCaretLineNum = -1;
             for (int i = 0; i < CC_NUM_STYLES; i++)
                 clearIndicator(curScintilla(), CC_IND_BASE + i);
+            {
+                uintptr_t bufId = (uintptr_t)notif->nmhdr.idFrom;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC),
+                               dispatch_get_main_queue(), ^{
+                    ccMaybeHintCiscoLanguage(curScintilla(), bufId);
+                });
+            }
+            break;
+        case NPPN_FILECLOSED:
+            gLangHintedBuffers.erase((uintptr_t)notif->nmhdr.idFrom);
+            break;
+        case SCN_DWELLSTART:
+            ccHandleDwellStart(curScintilla(), notif->position);
+            break;
+        case SCN_DWELLEND:
+            if (gCallTipsEnabled) sci(curScintilla(), SCI_CALLTIPCANCEL);
             break;
         case SCN_UPDATEUI:
+            if (notif->updated & SC_UPDATE_V_SCROLL)
+                ccMaybeRefreshForScroll(curScintilla());
             if (gPanel) {
                 NppHandle h = curScintilla();
                 if (h) {

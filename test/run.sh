@@ -12,11 +12,11 @@ OUT="build/test"
 mkdir -p "$OUT"
 
 echo "==> Building harness"
-clang++ -std=c++17 -O0 -g -Wall \
+clang++ -std=c++17 -O0 -g -Wall -fobjc-arc \
     -mmacosx-version-min=10.13 \
     -DCC_MAX_DECOMPRESSED_BYTES=1048576 \
     -DCC_MAX_NESTING_DEPTH=3 \
-    -framework Cocoa -framework CoreFoundation \
+    -framework Cocoa -framework CoreFoundation -framework Security \
     -o "$OUT/harness" \
     test/harness.mm
 
