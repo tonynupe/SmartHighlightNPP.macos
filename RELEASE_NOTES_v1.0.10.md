@@ -1,4 +1,6 @@
-# SmartHighlight (Cisco Collab) v1.0.9 Release Notes
+# SmartHighlight (Cisco Collab) v1.0.10 Release Notes
+
+Changes since 1.0.8, the last version offered in Plugin Admin. A 1.0.9 build was published only on the author's fork and was never in the catalog; everything in it is included here.
 
 ## New
 - Phone Control panel (prototype) for Cisco IP phones: view the screen, send keys, dial, run macros, show text, join multicast audio.
@@ -14,7 +16,7 @@
 - DTMF names follow the CiscoCollab table (BestEffort / PreferOOB / Prefer2833 / PreferBoth; NoDTMF / OOB / RFC2833 / OOB + RFC2833 / UnknownDTMF).
 - Certificates are decoded with the macOS Security framework (openssl is only a fallback).
 - The Plugins menu has five items: Toggle Panel, Phone Control, Extract Archive, Clear Cisco Overlay, Install/Update UDL.
-- Built with ARC; `build.sh` stamps version 1.0.9 and the test harness builds under ARC (43 assertions pass).
+- Built with ARC; `build.sh` stamps version 1.0.10 and the test harness builds under ARC (43 assertions pass).
 - The selected archive follows the Trash / delete / keep setting; archives and loose `.gz` files found inside the extracted folder are deleted once unpacked.
 - Added SECURITY.md describing network use, external programs and files.
 

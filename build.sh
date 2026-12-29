@@ -11,7 +11,7 @@
 set -eu
 
 NAME="SmartHighlightNPP"
-VERSION="1.0.9"
+VERSION="1.0.10"
 SRC="SmartHighlight.mm"
 OUT="build"
 STAGE="$OUT/$NAME"

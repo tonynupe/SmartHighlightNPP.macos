@@ -134,8 +134,8 @@ can be exercised cheaply. The shipped build uses 2 GB / 50.
 | **`current_version` stamped** | Was `0.0.0`, so Plugins Admin could not report the installed version. |
 | Build script + test harness added | Upstream had neither, so the released binary could not be reproduced from — or checked against — its source. |
 
-Behaviour, UI, parsing and highlighting changed in 1.0.9; see
-[RELEASE_NOTES_v1.0.9.md](RELEASE_NOTES_v1.0.9.md). Settings written by earlier builds to
+Behaviour, UI, parsing and highlighting changed in 1.0.10; see
+[RELEASE_NOTES_v1.0.10.md](RELEASE_NOTES_v1.0.10.md). Settings written by earlier builds to
 `~/.notepad++/plugins/Config` are copied to the host's config folder on first start, without
 overwriting existing files.
 
