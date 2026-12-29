@@ -54,6 +54,7 @@
 #define SC_INDICFLAG_VALUEFORE      1
 #define SC_INDICVALUEBIT            0x1000000
 #define INDIC_STRAIGHTBOX           8
+#define INDIC_TEXTFORE              17
 
 // Scintilla notifications (subset)
 #define SCN_UPDATEUI                2007
@@ -164,9 +165,10 @@ static int kStyleColor[MAX_STYLES] = {
     rgb(204, 126, 170),
 };
 
+// Neutral names: the palette is user-editable, so a color word would stop matching the swatch.
 static const char *kStyleNames[MAX_STYLES] = {
-    "Blue","Green","Orange","Gray","Slate",
-    "Mint","Violet","Olive","Red","Rose"
+    "Color 1","Color 2","Color 3","Color 4","Color 5",
+    "Color 6","Color 7","Color 8","Color 9","Color 10"
 };
 
 static NSColor *styleNSColor(int i) {
@@ -1078,22 +1080,72 @@ static int colorForStyleSlot(int ind) {
     return -1;
 }
 
+// ── Solid highlight (inverted text) ──────────────────────────────────────
+// Off ("Subtle", the default): translucent box drawn over the text.
+// On ("Solid"): opaque box drawn UNDER the text, plus two INDIC_TEXTFORE indicators that
+// recolor the text white or dark depending on the style color's luminance. Those two
+// indicators come from the host's allocator; if it cannot supply them, Solid is skipped
+// and the subtle look is used.
+static bool gSolidHighlight = true;
+static bool sTextResolved   = false;
+static int  sTextLight      = -1;   // text recolored white
+static int  sTextDark       = -1;   // text recolored dark
+
+static bool solidActive() {
+    if (!gSolidHighlight) return false;
+    if (!sTextResolved) {
+        sTextResolved = true;
+        int id = -1;
+        if (g_nppData._sendMessage(g_nppData._nppHandle, NPPM_ALLOCATEINDICATOR,
+                                   2, (intptr_t)&id) && id > 0) {
+            sTextLight = id;
+            sTextDark  = id + 1;
+        }
+    }
+    return sTextLight >= 0;
+}
+
+// bgr is a color stored as r | g<<8 | b<<16, as in kStyleColor.
+static bool styleWantsDarkText(int bgr) {
+    int r = bgr & 0xFF, g = (bgr >> 8) & 0xFF, b = (bgr >> 16) & 0xFF;
+    return (299 * r + 587 * g + 114 * b) / 1000 > 150;
+}
+
+static int styleIndexForSlot(int ind) {
+    for (int i = 0; i < MAX_STYLES; i++)
+        if (kStyleIndicator[i] == ind) return i;
+    return -1;
+}
+
+static void setupTextIndicators(NppHandle h) {
+    if (!solidActive()) return;
+    sci(h, SCI_INDICSETSTYLE, sTextLight, INDIC_TEXTFORE);
+    sci(h, SCI_INDICSETFORE,  sTextLight, 0xFFFFFF);
+    sci(h, SCI_INDICSETSTYLE, sTextDark,  INDIC_TEXTFORE);
+    sci(h, SCI_INDICSETFORE,  sTextDark,  0x101010);
+}
+
 static void setupIndicators(NppHandle h) {
+    const bool solid   = solidActive();
+    const int  alpha   = solid ? 255 : 115;
+    const int  outline = solid ? 255 : 245;
+    const int  under   = solid ? 1 : 0;
+    setupTextIndicators(h);
     if (remappedLayout()) {
         sci(h, SCI_INDICSETSTYLE,        sMuxIndicator, INDIC_STRAIGHTBOX);
         sci(h, SCI_INDICSETFLAGS,        sMuxIndicator, SC_INDICFLAG_VALUEFORE);
-        sci(h, SCI_INDICSETALPHA,        sMuxIndicator, 115);
-        sci(h, SCI_INDICSETOUTLINEALPHA, sMuxIndicator, 245);
-        sci(h, SCI_INDICSETUNDER,        sMuxIndicator, 0);
+        sci(h, SCI_INDICSETALPHA,        sMuxIndicator, alpha);
+        sci(h, SCI_INDICSETOUTLINEALPHA, sMuxIndicator, outline);
+        sci(h, SCI_INDICSETUNDER,        sMuxIndicator, under);
         return;
     }
     for (int i = 0; i < MAX_STYLES; i++) {
         int ind = indicatorForStyle(i);
         sci(h, SCI_INDICSETSTYLE,        ind, INDIC_STRAIGHTBOX);
         sci(h, SCI_INDICSETFORE,         ind, kStyleColor[i]);
-        sci(h, SCI_INDICSETALPHA,        ind, 115);
-        sci(h, SCI_INDICSETOUTLINEALPHA, ind, 245);
-        sci(h, SCI_INDICSETUNDER,        ind, 0);
+        sci(h, SCI_INDICSETALPHA,        ind, alpha);
+        sci(h, SCI_INDICSETOUTLINEALPHA, ind, outline);
+        sci(h, SCI_INDICSETUNDER,        ind, under);
     }
 }
 
@@ -1108,6 +1160,14 @@ static void fillRange(NppHandle h, int ind, intptr_t start, intptr_t len) {
         sci(h, SCI_SETINDICATORVALUE,   1);
     }
     sci(h, SCI_INDICATORFILLRANGE,  start, len);
+    if (solidActive()) {
+        int si = styleIndexForSlot(ind);
+        if (si >= 0) {
+            sci(h, SCI_SETINDICATORCURRENT, styleWantsDarkText(kStyleColor[si]) ? sTextDark : sTextLight);
+            sci(h, SCI_SETINDICATORVALUE,   1);
+            sci(h, SCI_INDICATORFILLRANGE,  start, len);
+        }
+    }
     gIndicatorStarts[ind].insert(start);
 }
 
@@ -1137,6 +1197,13 @@ static void clearIndicator(NppHandle h, int ind) {
 }
 
 static void clearAllIndicators(NppHandle h) {
+    if (sTextLight >= 0) {   // text-color layer of the Solid style (shared by all styles)
+        intptr_t len = sci(h, SCI_GETLENGTH);
+        for (int t : {sTextLight, sTextDark}) {
+            sci(h, SCI_SETINDICATORCURRENT, t);
+            sci(h, SCI_INDICATORCLEARRANGE, 0, len);
+        }
+    }
     if (remappedLayout()) {
         sci(h, SCI_SETINDICATORCURRENT, sMuxIndicator);
         sci(h, SCI_INDICATORCLEARRANGE, 0, sci(h, SCI_GETLENGTH));
@@ -1397,7 +1464,8 @@ static void saveSettings() {
                         @"autoLanguageHint": @(gAutoLanguageHint),
                         @"perFolderScope": @(gPerFolderScope),
                         @"extractSourceAction": @(gExtractSourceAction),
-                        @"showDiagnostics": @(gShowDiagnostics)};
+                        @"showDiagnostics": @(gShowDiagnostics),
+                        @"solidHighlight": @(gSolidHighlight)};
     NSData *data = [NSJSONSerialization dataWithJSONObject:d options:NSJSONWritingPrettyPrinted error:nil];
     if (data) [data writeToFile:path atomically:YES];
 }
@@ -1414,6 +1482,7 @@ static void loadSettings() {
     if (d[@"autoLanguageHint"])  gAutoLanguageHint  = [d[@"autoLanguageHint"] boolValue];
     if (d[@"perFolderScope"])    gPerFolderScope    = [d[@"perFolderScope"] boolValue];
     if (d[@"showDiagnostics"])   gShowDiagnostics  = [d[@"showDiagnostics"] boolValue];
+    if (d[@"solidHighlight"])    gSolidHighlight   = [d[@"solidHighlight"] boolValue];
     if (d[@"extractSourceAction"]) {
         int a = [d[@"extractSourceAction"] intValue];
         gExtractSourceAction = (a >= 0 && a <= 2) ? a : 0;
@@ -1904,7 +1973,6 @@ static std::vector<HighlightEntry> ccEntriesFromFile(NSString *path, bool *ok) {
 @property (strong) NSButton           *btnOpen, *btnSave;
 @property (strong) NSButton           *btnDebugParse, *btnDebugClear;
 @property (strong) NSButton           *btnDebugWrap;
-@property (strong) NSButton           *btnAutoColor;
 @property (strong) NSButton           *btnSamlFormat;
 @property (strong) NSButton           *btnExtractNested;
 @property (strong) NSButton           *btnSettings;
@@ -1995,14 +2063,6 @@ static std::vector<HighlightEntry> ccEntriesFromFile(NSString *path, bool *ok) {
     }
     [_colorDropdown selectItemAtIndex:0];
     [_colorDropdown.widthAnchor constraintGreaterThanOrEqualToConstant:110].active = YES;
-
-    _btnAutoColor = [NSButton checkboxWithTitle:@"Auto color"
-                                         target:self
-                                         action:@selector(actionToggleAutoColor:)];
-    _btnAutoColor.font = [NSFont systemFontOfSize:12];
-    _btnAutoColor.toolTip = @"Automatically advance to the next color on each Add";
-    _btnAutoColor.state = gAutoRotateColor ? NSControlStateValueOn : NSControlStateValueOff;
-    _btnAutoColor.translatesAutoresizingMaskIntoConstraints = NO;
 
     _btnSettings = [self makeIconButton:@"gearshape"
                                fallback:@"Settings"
@@ -2111,7 +2171,6 @@ static std::vector<HighlightEntry> ccEntriesFromFile(NSString *path, bool *ok) {
 
     NSStackView *topRow = [NSStackView stackViewWithViews:@[
         _colorDropdown,
-        _btnAutoColor,
         _btnAdd,
         _btnDelete,
         _btnNew,
@@ -2519,7 +2578,7 @@ static std::vector<HighlightEntry> ccEntriesFromFile(NSString *path, bool *ok) {
 
 - (void)actionToggleAutoColor:(id)sender {
     (void)sender;
-    // Works whether called from _btnAutoColor or the popover checkbox (tag 100)
+    // Called from the settings popover checkbox (tag 100)
     NSButton *btn = (NSButton *)sender;
     if ([btn isKindOfClass:[NSButton class]]) {
         gAutoRotateColor = (btn.state == NSControlStateValueOn);
@@ -2571,6 +2630,17 @@ static std::vector<HighlightEntry> ccEntriesFromFile(NSString *path, bool *ok) {
     }
 }
 
+- (void)actionToggleSolid:(id)sender {
+    if (![sender isKindOfClass:[NSButton class]]) return;
+    gSolidHighlight = (((NSButton *)sender).state == NSControlStateValueOn);
+    saveSettings();
+    if (gSolidHighlight && !solidActive())
+        [self appendDebugLine:@"[highlight] Solid style is not available on this host (it did not provide free indicators); using the subtle style."];
+    setupIndicators(g_nppData._scintillaMainHandle);
+    setupIndicators(g_nppData._scintillaSecondHandle);
+    applyAllHighlights();
+}
+
 - (void)actionExtractSourceChanged:(NSPopUpButton *)sender {
     NSInteger i = sender.indexOfSelectedItem;
     gExtractSourceAction = (i >= 0 && i <= 2) ? (int)i : 0;
@@ -2612,6 +2682,13 @@ static std::vector<HighlightEntry> ccEntriesFromFile(NSString *path, bool *ok) {
     chkAutoColor.font  = [NSFont systemFontOfSize:12];
     chkAutoColor.tag   = 100;
     chkAutoColor.state = gAutoRotateColor ? NSControlStateValueOn : NSControlStateValueOff;
+
+    NSButton *chkSolid = [NSButton checkboxWithTitle:@"Solid highlight (inverted text)"
+                                              target:self
+                                              action:@selector(actionToggleSolid:)];
+    chkSolid.font  = [NSFont systemFontOfSize:12];
+    chkSolid.state = gSolidHighlight ? NSControlStateValueOn : NSControlStateValueOff;
+    chkSolid.toolTip = @"Opaque background with white or dark text, chosen for contrast. Off: translucent box over the text.";
 
     NSButton *chkWrap = [NSButton checkboxWithTitle:@"Wrap lines in debug panel"
                                              target:self
@@ -2726,7 +2803,7 @@ static std::vector<HighlightEntry> ccEntriesFromFile(NSString *path, bool *ok) {
 
     NSStackView *stack = [NSStackView stackViewWithViews:@[
         titleLabel, sep0,
-        chkAutoColor, chkWrap, chkTips, chkLang, chkScope, btnParent, chkDiag, extractLbl, extractPop,
+        chkAutoColor, chkSolid, chkWrap, chkTips, chkLang, chkScope, btnParent, chkDiag, extractLbl, extractPop,
         sep1,
         paletteLabel, wellRow1, wellRow2,
         sep2, resetRow
@@ -2737,7 +2814,7 @@ static std::vector<HighlightEntry> ccEntriesFromFile(NSString *path, bool *ok) {
     stack.edgeInsets   = NSEdgeInsetsMake(14, 16, 14, 16);
     stack.translatesAutoresizingMaskIntoConstraints = NO;
 
-    NSView *contentView = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 380, 490)];
+    NSView *contentView = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 380, 520)];
     [contentView addSubview:stack];
     [NSLayoutConstraint activateConstraints:@[
         [stack.topAnchor      constraintEqualToAnchor:contentView.topAnchor],
@@ -2963,11 +3040,14 @@ static std::vector<HighlightEntry> ccEntriesFromFile(NSString *path, bool *ok) {
                         NSString *parentDir = [p stringByDeletingLastPathComponent];
                         NSString *gzErr = nil;
                         if (ccExtractGzipFile(p, parentDir, &gzErr)) {
-                            NSString *trashErr = nil;
-                            if (ccTrashItemAtPath(p, NULL, &trashErr)) {
-                                [self appendDebugLine:[NSString stringWithFormat:@"[extract] Nested: %@ -> extracted (original to Trash)", [p lastPathComponent]]];
+                            // Intermediate copy already unpacked next to the user's data: remove it
+                            // for good so the extraction stays tidy. Only the archive the user
+                            // selected follows the Trash / delete / keep setting.
+                            NSError *rmErr = nil;
+                            if ([fm removeItemAtPath:p error:&rmErr]) {
+                                [self appendDebugLine:[NSString stringWithFormat:@"[extract] Nested: %@ -> extracted", [p lastPathComponent]]];
                             } else {
-                                [self appendDebugLine:[NSString stringWithFormat:@"[extract] Nested: %@ -> extracted (original kept: %@)", [p lastPathComponent], trashErr ?: @"unknown"]];
+                                [self appendDebugLine:[NSString stringWithFormat:@"[extract] Nested: %@ -> extracted (could not remove: %@)", [p lastPathComponent], rmErr.localizedDescription ?: @"unknown"]];
                             }
                         } else {
                             [self appendDebugLine:[NSString stringWithFormat:@"[extract] Nested failed (%@): %@", [p lastPathComponent], gzErr ?: @"unknown"]];
@@ -2987,9 +3067,9 @@ static std::vector<HighlightEntry> ccEntriesFromFile(NSString *path, bool *ok) {
                             [self appendDebugLine:[NSString stringWithFormat:@"[extract] Warning: could not fix permissions on nested %@", nestedOut]];
                         }
                         nestedCount++;
-                        NSString *trashErr = nil;
-                        if (!ccTrashItemAtPath(p, NULL, &trashErr)) {
-                            [self appendDebugLine:[NSString stringWithFormat:@"[extract] Kept %@ (could not move to Trash: %@)", [p lastPathComponent], trashErr ?: @"unknown"]];
+                        NSError *nestedRmErr = nil;
+                        if (![fm removeItemAtPath:p error:&nestedRmErr]) {
+                            [self appendDebugLine:[NSString stringWithFormat:@"[extract] Kept %@ (could not remove: %@)", [p lastPathComponent], nestedRmErr.localizedDescription ?: @"unknown"]];
                         }
                         if (depth + 1 < kCCMaxNestingDepth) {
                             [pendingDirs addObject:@{@"path": nestedOut, @"depth": @(depth + 1)}];
@@ -3010,14 +3090,14 @@ static std::vector<HighlightEntry> ccEntriesFromFile(NSString *path, bool *ok) {
             } else if (gExtractSourceAction == 2) {
                 [self appendDebugLine:[NSString stringWithFormat:@"[extract] Source kept: %@", srcName]];
             } else if (gExtractSourceAction == 0) {
-                NSError *trashErr = nil;
-                if ([fm trashItemAtURL:[NSURL fileURLWithPath:archivePath]
-                      resultingItemURL:nil error:&trashErr]) {
-                    [self appendDebugLine:[NSString stringWithFormat:@"[extract] Source moved to Trash: %@", srcName]];
+                NSString *trashErr = nil, *landed = nil;
+                if (ccTrashItemAtPath(archivePath, &landed, &trashErr)) {
+                    [self appendDebugLine:[NSString stringWithFormat:@"[extract] Source moved to Trash: %@%@", srcName,
+                                          landed.length ? [NSString stringWithFormat:@" (recover from %@)", landed] : @""]];
                 } else {
                     [self appendDebugLine:[NSString stringWithFormat:
                         @"[extract] Warning: could not move %@ to Trash, original kept (%@)",
-                        srcName, trashErr.localizedDescription ?: @"unknown"]];
+                        srcName, trashErr ?: @"unknown"]];
                 }
             } else {
                 NSError *removeErr = nil;

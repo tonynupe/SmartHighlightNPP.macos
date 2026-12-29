@@ -42,11 +42,14 @@ parsing, XML formatting and extraction are also in the editor's right-click "Sma
 
 Settings (gear in the panel):
 
-- Auto color, debug-log wrapping, hover tips, and a hint when a file looks like a Cisco log.
+- Auto color, **Solid highlight (inverted text)** (on by default: opaque background with white or
+  dark text, chosen for contrast; off = translucent box), debug-log wrapping, hover tips, and a hint
+  when a file looks like a Cisco log.
 - **Highlight scope:** off = one global list. On = a list per folder, or the list of the nearest
   parent folder that already has one. "Use parent folder's list" merges a folder into its parent.
 - **After extracting, the original archive:** moved to the Trash (default), deleted, or kept.
-  Archives found inside the extracted folder are moved to the Trash; if that fails they are kept.
+  Archives found inside the extracted folder (nested archives and loose `.gz` files) are removed
+  for good once they have been unpacked.
 - **Show diagnostic messages** in the log (off by default).
 
 Presets: panel > list-star button (SIP/CUCM, Errors, Media/DTMF, SAML/SSO, and your own saved sets).
@@ -138,10 +141,11 @@ overwriting existing files.
 
 ## Security review
 
-The highlighter, parsers and extractor have no network capability. Phone Control is the one
-exception: it connects only to the phone address you enter, over HTTP or HTTPS, with the credentials
-you provide (Basic authentication). It stores a password only in the macOS Keychain, and only if
-you tick "Remember in Keychain". It sends no data anywhere else.
+See [SECURITY.md](SECURITY.md) for the full list of what the plugin connects to, runs, reads and
+writes. In short: the highlighter, parsers and extractor have no network capability. Phone Control is
+the one exception: it connects only to the phone address you enter, with the credentials you provide
+(Basic authentication). A password is stored only in the macOS Keychain, and only if you tick
+"Remember in Keychain".
 
 Subprocesses use argv arrays and absolute paths, with no shell invocation, and there is no dynamic
 code loading or obfuscation. Path traversal in extraction is contained — `tar` refuses `..` and

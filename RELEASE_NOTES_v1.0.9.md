@@ -3,7 +3,8 @@
 ## New
 - Phone Control panel (prototype) for Cisco IP phones: view the screen, send keys, dial, run macros, show text, join multicast audio.
 - Toolbar buttons for the panel, Phone Control and Extract Archive.
-- Right-click "SmartHighlight" submenu with five quick highlight colors; editable color palette.
+- Right-click "SmartHighlight" submenu with five quick highlight colors; editable color palette (colors are now named Color 1 to Color 10).
+- Solid highlight style (opaque background, white or dark text chosen for contrast), on by default; it can be turned off in Settings.
 - Highlight presets (four built-in sets plus your own) and optional per-folder highlight lists.
 - Hover tips for Q.850 causes and DTMF tuples.
 - Files over 2 MB are highlighted around the visible window.
@@ -13,7 +14,9 @@
 - DTMF names follow the CiscoCollab table (BestEffort / PreferOOB / Prefer2833 / PreferBoth; NoDTMF / OOB / RFC2833 / OOB + RFC2833 / UnknownDTMF).
 - Certificates are decoded with the macOS Security framework (openssl is only a fallback).
 - The Plugins menu has five items: Toggle Panel, Phone Control, Extract Archive, Clear Cisco Overlay, Install/Update UDL.
-- Built with ARC; build.sh stamps version 1.0.9 and the test harness builds under ARC (43 assertions pass).
+- Built with ARC; `build.sh` stamps version 1.0.9 and the test harness builds under ARC (43 assertions pass).
+- The selected archive follows the Trash / delete / keep setting; archives and loose `.gz` files found inside the extracted folder are deleted once unpacked.
+- Added SECURITY.md describing network use, external programs and files.
 
 ## Migration
 On first start, files saved by earlier builds in ~/.notepad++/plugins/Config (scopes, settings, palette, phone settings, presets) are copied to the host's config folder. Existing files there are never overwritten.
